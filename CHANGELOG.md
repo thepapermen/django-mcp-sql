@@ -52,6 +52,12 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 - Logout also deletes the user's refresh tokens and pending authorization
   codes, and a code exchange or refresh in progress at that moment no longer
   leaves a working token behind.
+- **`MCPAuthRejectionLog` rows of `/mcp/sql/` were lost under
+  `ATOMIC_REQUESTS`.** With `ATOMIC_REQUESTS=True` on the alias holding the
+  audit tables, every denial of a known user (removed MFA, revoked profile,
+  dead session, wrong scope or application, inactive account) was rolled back
+  together with the 401. The endpoint is now non-atomic on every alias, like
+  the tool surfaces.
 
 ## 0.1.0b6 - 2026-11-09
 
