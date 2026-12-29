@@ -885,8 +885,8 @@ SELECT "user", "current_user" FROM (SELECT g AS "user", id AS "current_user" FRO
 SELECT '10' ^@ '1' AS a, '4' ^@ '2' AS b, 'x' || 'abc' ^@ 'a' AS c
 SELECT id, g ^@ 'a' AS a, NOT g ^@ 'A' AS b FROM t ORDER BY id
 SELECT !! to_tsquery('simple', 'a') AS a, !!'b'::tsquery && 'c'::tsquery AS b
-SELECT (s).copy AS v FROM (SELECT 1 AS copy) s
-SELECT (s).pg_sleep AS a, s.pg_column_size AS b FROM (SELECT 1 AS pg_sleep, (SELECT 2 AS pg_column_size)) s
+SELECT s.copy AS v FROM (SELECT 1 AS copy) s
+SELECT s.pg_sleep AS a, s.pg_column_size AS b FROM (SELECT 1 AS pg_sleep, (SELECT 2 AS pg_column_size)) s
 SELECT p.pg_sleep AS a, (v).column2 AS b FROM (SELECT 9 AS pg_sleep) p, (VALUES (1, 'a'), (2, 'b')) v ORDER BY 2
 WITH u AS (SELECT id, amount FROM u WHERE id < 4) SELECT id, amount FROM u ORDER BY id
 WITH x AS (SELECT id FROM t WHERE id < 3), "X" AS (SELECT 5 AS id) SELECT id FROM x UNION ALL SELECT id FROM "X" ORDER BY id
@@ -1133,6 +1133,9 @@ SELECT s.to_jsonb FROM t AS s("To_Jsonb")
 WITH "T" AS (SELECT 1 AS to_jsonb) SELECT t.to_jsonb FROM t
 
 == disallowed_function
+# Valid, and refused on purpose: see "(x).name" in docs/architecture.md.
+SELECT (s).copy AS v FROM (SELECT 1 AS copy) s
+SELECT (s).pg_sleep AS a, s.pg_column_size AS b FROM (SELECT 1 AS pg_sleep, (SELECT 2 AS pg_column_size)) s
 SELECT id, pg_typeof(x) AS ty FROM t WHERE id = 1
 SELECT id, current_user AS cu FROM t WHERE id = 1
 SELECT id, version() AS v FROM t WHERE id = 1

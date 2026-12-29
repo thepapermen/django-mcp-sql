@@ -28,7 +28,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   transaction now sets it to `on`. It is PostgreSQL's default; only installs that
   turned it off were affected.
 - Refused now: `system_user` (the login, PostgreSQL 16+), every `crosstab<N>`, and
-  denied functions called as `x.name` where `x` has no such column.
+  denied functions called as `x.name` where `x` has no such column. `(x).name` with
+  a denied name is always refused, even for a real column: `x` may be a column with
+  text chosen by the query, and the function would get it. Write `x.name` instead.
 
 ## 0.2.0b1 - 2026-12-29
 

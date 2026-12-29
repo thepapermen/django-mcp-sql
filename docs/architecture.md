@@ -237,16 +237,23 @@ PostgreSQL's reading of the query, not on another project's.
   (every FROM item called `x`, anywhere in the query, has it, going by the query
   itself and the model's fields), or if the function cannot take `x` as its only
   argument (`version`, `has_*`).
+- **`(x).name` always counts as that call**, so a denied name is refused there even
+  if `x` is a row that has the column. The reason: `x` may also be a column, with
+  text that the query chose, and then the function gets that text. To rule this out,
+  the gate would have to know every place a column can come from; in review, two
+  missed ones (a column behind `(r).*`, and `column1` of a bare `VALUES`) each let a
+  query run `current_setting`. `x.name` can only pass a whole row. Write `x.name`.
 - **An unqualified table is the one in `public`.** With a `db_table` in another
   schema (`analytics"."widget`), queries must name the schema. With tables found
   through a `search_path`, only the unqualified name is accepted.
-- **Very deep queries are refused** (libpg_query's own check, at thousands of
-  levels). protobuf's limit of 100 messages would stop a chain of some 50 `||`, so
+- **Very deep queries are refused** by libpg_query's own check, which depends on the
+  thread's stack: `1+1+…` may have about 5,000 terms at 8 MiB and 2,000 at 1 MiB.
+  protobuf's limit of 100 messages would stop a chain of about 45 operators, so
   the module lifts it through a private protobuf call, **for the whole process**.
   Where that call is missing (Alpine, whose protobuf is pure Python; or a later
   release), such queries get a `parse_error`. Lifted, deep input can crash protobuf
   in threads with a small stack: before 7.34 at 1 MiB, hence the floor; since then
-  at 128 KiB, but not at 160.
+  below about 192 KiB.
 - **Other server versions read a few texts differently.** A newer one may know
   syntax the gate refuses; PostgreSQL 14 reads `1_000` as `1 AS _000`.
 - **UTF-8 databases are assumed.** Another encoding cuts names longer than 63 bytes
@@ -790,12 +797,10 @@ The load-bearing invariants and footguns, grouped by layer:
 - **Row cap is most-restrictive-wins across three sources.** `run_query`'s
   effective row cap is `min(tool_kwarg, sql_LIMIT_N, HARD_LIMIT)`, falling
   back to `DEFAULT_LIMIT` when neither tool kwarg nor SQL LIMIT is set.
-  `parser.extract_limit` reads what the user wrote in SQL so the executor
-  can honor a small `LIMIT N`; `parser.render_checked` then wraps the query with
-  `clamped+1` for the N+1 truncation-detection trick. Without
-  most-restrictive, the executor would silently *raise* a user's `LIMIT 3`
-  to `LIMIT 10+1` and return 10 rows + `truncated=True` — confusing the
-  caller about both the row count and the truncation reason.
+  `parser.extract_limit` reads the query's own `LIMIT N`, so that it can exceed
+  `DEFAULT_LIMIT` (up to `HARD_LIMIT`); `parser.render_checked` wraps the query with
+  `clamped+1`, to see whether there was a row more. The query keeps its own LIMIT
+  inside the wrapper, so nothing can raise it.
   `test_executor.TestExecutorLimitClamp` pins each ordering combination.
 - **Truncation has two axes, one flag — but row-count truncation only
   fires when the SERVER capped.** Byte truncation (`BYTES_LIMIT`) always

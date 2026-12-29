@@ -176,6 +176,7 @@ REFUSED = {
         "SELECT s.pg_sleep FROM (SELECT 1 AS pg_sleep) s(a)",
         'SELECT s.pg_sleep FROM (SELECT 1 AS "Pg_Sleep") s',
         "SELECT (s).pg_sleep FROM (SELECT 1 AS pg_sleep, * FROM auth_group) s",
+        "SELECT (s).pg_sleep FROM (SELECT 1 AS pg_sleep) s",
         "SELECT p.current_setting FROM auth_permission p",
         # `x` is a column here, so `(x).f` is not a field of the row `x`.
         "SELECT (x).current_setting "
@@ -273,7 +274,7 @@ ACCEPTED = [
     "SELECT q.array_agg FROM (SELECT array_agg(id) FROM auth_group) q",
     "WITH q AS (SELECT array_agg(id) FROM auth_group) SELECT q.array_agg FROM q",
     "WITH q(pg_x) AS (SELECT 1) SELECT q.pg_x FROM q",
-    "SELECT (s).pg_sleep, s.pg_sleep FROM (SELECT 1 AS pg_sleep) s",
+    "SELECT s.pg_sleep FROM (SELECT 1 AS pg_sleep) s",
     "SELECT copy.a FROM (SELECT 1) AS copy(a)",
     "SELECT public.auth_permission.pg_x FROM auth_permission",
     "SELECT q.pg_x FROM (SELECT " + "(SELECT " * 600 + "1 AS pg_x" + ")" * 600 + ") q",

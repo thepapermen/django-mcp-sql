@@ -158,7 +158,8 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:14
+        # The parser's own version; the other jobs run on the floor.
+        image: postgres:18
         env:
           POSTGRES_PASSWORD: postgres
         ports:

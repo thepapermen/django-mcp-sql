@@ -26,7 +26,7 @@ from mcp_sql.schemas import OutcomeReason
 postgast: Any = import_module("postgast")
 pb: Any = import_module("postgast.pg_query_pb2")
 
-# protobuf reads at most 100 nested messages, about 47 chained operators; this
+# protobuf reads at most 100 nested messages, about 45 chained operators; this
 # lifts it, for the whole process. libpg_query checks the depth itself. Not a
 # public API; without it, deeper queries are refused.
 with contextlib.suppress(ImportError, AttributeError):
@@ -178,9 +178,8 @@ _POSITION_FIELDS: frozenset[str] = frozenset(
 _WRAPPER = "SELECT * FROM ({}\n) AS mcp_sql_query LIMIT {}"
 
 Relation: TypeAlias = tuple[str, str]
-# The columns of a FROM item. `None` among them: there may be more.
+# The columns that a FROM item surely has.
 Columns: TypeAlias = frozenset[str | None]
-UNKNOWN: Columns = frozenset({None})
 
 
 class QueryRejectedError(Exception):
@@ -226,10 +225,9 @@ def parse_and_validate(
             f"Root is {type(root).__name__}, not a SELECT-shaped query",
         )
     # Security reasons before ergonomic ones: the audit row names the real problem.
-    # The database may have columns that Django does not declare: hence `None`.
     walk = _walk(root)
     walk.known = {
-        relation_of(table): frozenset({*map(pg_name, names), None})
+        relation_of(table): frozenset(map(pg_name, names))
         for table, names in (table_columns or {}).items()
     }
     _check_shape(walk)
@@ -351,21 +349,12 @@ def _names(parts: Iterable[Message]) -> list[str | None]:
     return [p.string.sval if p.HasField("string") else None for p in parts]
 
 
-def _is_star(node: Any) -> bool:
-    """`*`, `x.*` or `(x).*`."""
-    if not isinstance(node, pb.ColumnRef | pb.A_Indirection):
-        return False
-    parts = node.fields if isinstance(node, pb.ColumnRef) else node.indirection
-    return bool(parts[-1].HasField("a_star"))
-
-
 @dataclass
 class _Walk:
     nodes: list[Message] = field(default_factory=list)
-    # Each table reference, with the CTE it names.
-    tables: list[tuple[Message, Message | None]] = field(default_factory=list)
     projected: list[Message] = field(default_factory=list)
     known: dict[Relation, Columns] = field(default_factory=dict)
+    # The CTE that a table reference names, by the position of that reference.
     cte_at: dict[int, Message] = field(default_factory=dict)
     cte_columns: dict[int, Columns] = field(default_factory=dict)
 
@@ -389,10 +378,8 @@ def _walk(root: Message) -> _Walk:
         if in_projection and isinstance(node, pb.ColumnRef):
             walk.projected.append(node)
         elif isinstance(node, pb.RangeVar):
-            ctes = None if node.schemaname else visible.get(node.relname)
-            walk.tables.append((node, ctes[-1] if ctes else None))
-            if ctes:
-                walk.cte_at[node.location] = ctes[-1]
+            if not node.schemaname and visible.get(node.relname):
+                walk.cte_at[node.location] = visible[node.relname][-1]
         select = isinstance(node, pb.SelectStmt)
         own = [i.common_table_expr for i in node.with_clause.ctes] if select else []
         # Last in, first out: the CTEs in their order, the SELECT, the end of the WITH.
@@ -435,20 +422,20 @@ def _check_shape(walk: _Walk) -> None:
 
 
 def _check_tables(walk: _Walk, allowed_tables: Collection[str]) -> set[str]:
-    if walk.of(pb.RangeFunction) or walk.of(pb.RangeTableFunc) or walk.of(pb.JsonTable):
+    if walk.of(pb.RangeFunction | pb.RangeTableFunc | pb.JsonTable):
         _reject(
             OutcomeReason.DISALLOWED_CONSTRUCT,
             "Table-valued functions in FROM are not supported on the MCP surface",
         )
     allowed = {relation_of(table): table for table in allowed_tables}
     referenced = set()
-    for table, cte in walk.tables:
+    for table in walk.of(pb.RangeVar):
         schema, name = table.schemaname, table.relname
         if schema in SYSTEM_SCHEMAS or schema.startswith("pg_"):
             _reject(OutcomeReason.SYSTEM_SCHEMA, f"Schema '{schema}' is off limits")
         if not schema and name.startswith("pg_"):
             _reject(OutcomeReason.SYSTEM_SCHEMA, f"Table '{name}' is in pg_*")
-        if cte is not None:
+        if table.location in walk.cte_at:
             continue
         db_table = allowed.get((schema or "public", name))
         if db_table is None:
@@ -497,13 +484,16 @@ def _check_whole_rows(walk: _Walk, calls: list[tuple[str, str]]) -> None:
         if arg.HasField("column_ref")
     }
     stars = [r for r in walk.of(pb.ColumnRef) if r.location not in counted]
-    if any(map(_is_star, [*stars, *walk.of(pb.A_Indirection)])):
+    if any(r.fields[-1].HasField("a_star") for r in stars) or any(
+        i.indirection[-1].HasField("a_star") for i in walk.of(pb.A_Indirection)
+    ):
         _reject(star, "SELECT * is rejected; enumerate columns explicitly")
     for row, name in calls:
         if name in WHOLE_ROW_FUNCTIONS:
             _reject(star, f"'{row}.{name}' may call a function on the whole row")
     aliases = {
-        t.alias.aliasname if t.HasField("alias") else t.relname for t, _ in walk.tables
+        t.alias.aliasname if t.HasField("alias") else t.relname
+        for t in walk.of(pb.RangeVar)
     }
     for ref in walk.projected:
         names = _names(ref.fields)
@@ -512,35 +502,29 @@ def _check_whole_rows(walk: _Walk, calls: list[tuple[str, str]]) -> None:
 
 
 # PostgreSQL reads `x.name` and `(x).name` as the call `name(x)` when `x` has no
-# column `name`. The rest finds those; any doubt counts as a call.
+# column `name`. The rest finds those; any doubt counts as a call. `(x).name` always
+# does: `x` may be a column holding text that the query chose, while `x.name` can
+# only pass a whole row.
 
 
 def _calls_as_fields(walk: _Walk) -> list[tuple[str, str]]:
-    """Each `x.name` that may be a call, as `(x, name)`.
+    """Each `(x).name`, and each `x.name` that may be a call, as `(x, name)`.
 
     `x` surely has the column if every FROM item called `x` has it, anywhere in the
     query: which of them is visible does not matter then."""
     rows = _rows(walk)
-    # A bare VALUES has columns too: its ORDER BY can name them.
-    values = [_output_columns(q) for q in walk.of(pb.SelectStmt) if q.values_lists]
-    columns = frozenset().union(*set().union(*rows.values()), *values)
     fields: dict[tuple[str, str], None] = {}  # an ordered set
-    calls = []
     for ref in walk.of(pb.ColumnRef):
         *_, row, name = [None, *_names(ref.fields)]
         if row and name:
             fields[row, name] = None
+    calls = [
+        (row, name)
+        for row, name in fields
+        if row not in rows or not all(name in columns for columns in rows[row])
+    ]
     for node in walk.of(pb.A_Indirection):
-        names = _names(node.indirection)
-        arg = _names(node.arg.column_ref.fields)
-        row, name = arg[0] if len(arg) == 1 else None, names[0]
-        # `(s).name`: `s` is a row unless some column may be called `s`.
-        if row and name and columns.isdisjoint({row, None}):
-            fields[row, name] = names[0] = None
-        calls += [("(...)", name) for name in names if name]
-    for row, name in fields:
-        if not all(name in found for found in rows.get(row, {UNKNOWN})):
-            calls.append((row, name))
+        calls += [("(...)", name) for name in _names(node.indirection) if name]
     return calls
 
 
@@ -559,20 +543,20 @@ def _rows(walk: _Walk) -> dict[str, set[Columns]]:
 
 
 def _item_columns(item: Any, walk: _Walk) -> Columns:
-    if item.alias.colnames:  # may rename only the first columns
-        return frozenset({*_names(item.alias.colnames), None})
+    if item.alias.colnames:
+        return frozenset(_names(item.alias.colnames))
     if isinstance(item, pb.RangeSubselect):
         return _output_columns(item.subquery.select_stmt)
     if not isinstance(item, pb.RangeVar):
-        return UNKNOWN
+        return frozenset()
     cte: Any = walk.cte_at.get(item.location)
     if cte is None:
         relation = (item.schemaname or "public", item.relname)
-        return walk.known.get(relation, UNKNOWN)
+        return walk.known.get(relation, frozenset())
     if cte.location not in walk.cte_columns:
         columns = _output_columns(cte.ctequery.select_stmt)
         if cte.aliascolnames:
-            columns = frozenset({*_names(cte.aliascolnames), None})
+            columns = frozenset(_names(cte.aliascolnames))
         walk.cte_columns[cte.location] = columns
     return walk.cte_columns[cte.location]
 
@@ -581,9 +565,8 @@ def _output_columns(query: Any) -> Columns:
     while query.op != pb.SETOP_NONE:
         query = query.larg
     if query.values_lists:
-        values = [_unwrap(value) for value in query.values_lists[0].list.items]
-        names = {f"column{i + 1}" for i in range(len(values))}
-        return frozenset(names | ({None} if any(map(_is_star, values)) else set()))
+        width = len(query.values_lists[0].list.items)
+        return frozenset(f"column{i + 1}" for i in range(width))
     return frozenset(
         item.res_target.name or _output_name(item.res_target.val)
         for item in query.target_list
