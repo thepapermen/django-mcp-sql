@@ -256,6 +256,10 @@ PostgreSQL's reading of the query, not on another project's.
   release), such queries get a `parse_error`. Lifted, deep input can crash protobuf
   in threads with a small stack: before 7.34 at 1 MiB, hence the floor; since then
   below about 192 KiB.
+- **More than 255 operator characters in a row are refused**, before parsing, also in a
+  comment or string (a long `-----` line). PostgreSQL's scanner reads the rest of
+  such a run again at each comment or sign in it: 1 MiB of `/**/` would take minutes
+  here, and again on the server, where `statement_timeout` does not interrupt it.
 - **Other server versions read a few texts differently.** A newer one may know
   syntax the gate refuses; PostgreSQL 14 reads `1_000` as `1 AS _000`.
 - **UTF-8 databases are assumed.** Another encoding cuts names longer than 63 bytes

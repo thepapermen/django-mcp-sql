@@ -388,6 +388,18 @@ def test_cost_grows_with_the_length_only(sql):
         tracemalloc.stop()
 
 
+@pytest.mark.parametrize("run", ["-" * 256, "/**/" * 250_000, "+" * 1_000_000])
+def test_a_long_run_of_operators_is_refused_unread(run):
+    start = process_time()
+    assert gate(f"SELECT 1 {run}")[0] == OutcomeReason.DISALLOWED_CONSTRUCT
+    assert process_time() - start < 5
+
+
+def test_operator_runs_up_to_255():
+    assert gate(f"SELECT 1 {'-' * 255}")[0] is None
+    assert gate(f"SELECT '{'=' * 256}'")[0] == OutcomeReason.DISALLOWED_CONSTRUCT
+
+
 def test_unknown_columns_make_a_call():
     sql = "SELECT p.pg_x FROM auth_permission p"
     assert gate(sql, columns=None)[0] == OutcomeReason.DISALLOWED_FUNCTION

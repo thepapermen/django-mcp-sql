@@ -20,6 +20,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   for a declared `t`, which means `public.t`. If your tables are found in another
   schema through `search_path`, queries must not name that schema.
 - `FETCH FIRST n ROWS ONLY` is accepted, as another spelling of `LIMIT n`.
+- More than 255 operator characters in a row are refused, also in a comment or string,
+  such as a long `-----` line: PostgreSQL's scanner needs minutes for a very long run.
 
 ### Fixed
 

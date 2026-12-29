@@ -92,6 +92,10 @@ DENIED_FUNCTIONS_PREFIX: tuple[str, ...] = (
 )
 # tablefunc's `crosstab`, `crosstab2`, ... and an operator's own `crosstab<N>`.
 _CROSSTAB = re.compile(r"crosstab[0-9]*")
+# PostgreSQL's scanner reads the rest of such a run again at each comment or sign in
+# it: minutes for 1 MiB of `/**/`, here and on the server, past `statement_timeout`.
+_OPERATOR_RUN = re.compile(r"[-+*/<>=~!@#%^&|`?]+")
+_MAX_OPERATOR_RUN = 255
 # Return many rows per input row. Not every such function: the timeout and the
 # row cap bound the rest.
 DENIED_SRF_FUNCTIONS: frozenset[str] = frozenset(
@@ -284,6 +288,12 @@ def _reject(reason: OutcomeReason, detail: str) -> NoReturn:
 def _parse(sql: str) -> list[Message]:
     if "\0" in sql:  # libpg_query would stop reading here
         _reject(OutcomeReason.PARSE_ERROR, "SQL contains a NUL character")
+    if any(len(run[0]) > _MAX_OPERATOR_RUN for run in _OPERATOR_RUN.finditer(sql)):
+        _reject(
+            OutcomeReason.DISALLOWED_CONSTRUCT,
+            f"More than {_MAX_OPERATOR_RUN} operator characters in a row (as in "
+            "`-----`), also inside a comment or string: shorten the line",
+        )
     try:
         return list(postgast.parse(sql).stmts)
     except Exception as exc:  # a syntax error, too deep, not UTF-8, ...
