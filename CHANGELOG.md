@@ -37,8 +37,7 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 
 - `MCP_SQL["REFRESH_TOKEN_MAX_AGE_SECONDS"]` (default 0 = off) turns refresh
   tokens on with a hard cap counted from the consent. It requires
-  `OAUTH2_PROVIDER["REFRESH_TOKEN_REUSE_PROTECTION"] = True` and a
-  `REFRESH_TOKEN_EXPIRE_SECONDS` of 0 or at least the cap. Migration `0013`
+  `OAUTH2_PROVIDER["REFRESH_TOKEN_REUSE_PROTECTION"] = True`. Migration `0013`
   adds the table that records each consent. See `docs/oauth.md` → "Refresh
   tokens (opt-in)".
 

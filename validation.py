@@ -21,7 +21,6 @@ does not require them.
 import re
 import sys
 from collections.abc import Mapping
-from datetime import timedelta
 from typing import Any
 from urllib.parse import unquote
 from urllib.parse import urlparse
@@ -567,9 +566,6 @@ def _validate_refresh_tokens(cap: Any) -> None:
       stolen one first would keep a working chain until the cap. With it, a
       second use of a token revokes the whole chain (required for public
       clients by OAuth 2.1 §4.3.1 and RFC 9700 §4.14.2).
-    - `REFRESH_TOKEN_EXPIRE_SECONDS` must be 0 (never) or at least the cap:
-      `cleartokens` deletes spent refresh tokens older than it, and a second
-      use of a deleted one is not recognised.
     - `REFRESH_TOKEN_GRACE_PERIOD_SECONDS` must be 0. A grace period answers
       a second use with the tokens already issued, which hashed storage no
       longer has: DOT fails with a 500.
@@ -593,16 +589,6 @@ def _validate_refresh_tokens(cap: Any) -> None:
             "requires OAUTH2_PROVIDER['REFRESH_TOKEN_REUSE_PROTECTION'] = True "
             f"(got {oauth2_settings.REFRESH_TOKEN_REUSE_PROTECTION!r}): without it "
             "whoever uses a stolen refresh token first keeps a working chain."
-        )
-        raise ImproperlyConfigured(msg)
-    expire = oauth2_settings.REFRESH_TOKEN_EXPIRE_SECONDS or 0
-    if isinstance(expire, timedelta):  # DOT takes either
-        expire = expire.total_seconds()
-    if not isinstance(expire, int | float) or (expire != 0 and expire < cap):
-        msg = (
-            "OAUTH2_PROVIDER['REFRESH_TOKEN_EXPIRE_SECONDS'] must be 0 or at least "
-            f"MCP_SQL.REFRESH_TOKEN_MAX_AGE_SECONDS ({cap}); got {expire!r}. A lower "
-            "value lets cleartokens delete what detects a reused refresh token."
         )
         raise ImproperlyConfigured(msg)
     if oauth2_settings.REFRESH_TOKEN_GRACE_PERIOD_SECONDS != 0:

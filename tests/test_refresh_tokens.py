@@ -157,6 +157,31 @@ class TestOn:
         family.save()
         assert _refused(refresh(client, token))
 
+    def test_an_idle_limit_shorter_than_the_cap(self, client, mcp_user, settings):
+        """It ends an unused chain; `cleartokens` leaves one in use alone, and
+        with it the cap."""
+        idle = CAP // 4
+        settings.OAUTH2_PROVIDER = {
+            **settings.OAUTH2_PROVIDER,
+            "REFRESH_TOKEN_EXPIRE_SECONDS": idle,
+        }
+        spent = sign_in(client, mcp_user)["refresh_token"]
+        token = refresh(client, spent).json()["refresh_token"]
+        RefreshToken.objects.filter(revoked__isnull=False).update(
+            revoked=timezone.now() - timedelta(seconds=idle + 1)
+        )
+        clear_expired()
+        assert _refused(refresh(client, spent))
+        response = refresh(client, token)
+        assert response.status_code == HTTPStatus.OK, response.content
+        token = response.json()["refresh_token"]
+
+        AccessToken.objects.update(expires=timezone.now() - timedelta(seconds=idle + 1))
+        assert _refused(refresh(client, token))
+        AccessToken.objects.update(expires=timezone.now())
+        _age(token, CAP + 1)
+        assert _refused(refresh(client, token))
+
     def test_a_password_grant_gets_none(self, client, mcp_user):
         """No consent behind it, so nothing to count the cap from."""
         Application.objects.create(
