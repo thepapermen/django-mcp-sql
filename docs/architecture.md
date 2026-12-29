@@ -242,7 +242,8 @@ PostgreSQL's reading of the query, not on another project's.
   text that the query chose, and then the function gets that text. To rule this out,
   the gate would have to know every place a column can come from; in review, two
   missed ones (a column behind `(r).*`, with `BAN_SELECT_STAR` off, and `column1` of
-  a bare `VALUES`) each let a query run `current_setting`. `x.name` can only pass a whole row. Write `x.name`.
+  a bare `VALUES`) each let a query run `current_setting`. `x.name` can only pass a whole row: write that where
+  `x` is a table or subquery. For a composite column there is no other form.
 - **An unqualified table counts as the one in `public`.** With a `db_table` in
   another schema (`analytics"."widget`), queries must name the schema. With tables
   found through a `search_path`, only the unqualified name is accepted. The gate does
@@ -250,12 +251,13 @@ PostgreSQL's reading of the query, not on another project's.
   read role would come before the one in `public`, so create no such schema.
 - **Very deep queries are refused** by libpg_query's own check, which depends on the
   thread's stack: `1+1+…` may have about 5,000 terms at 8 MiB and 2,000 at 1 MiB.
-  protobuf's limit of 100 messages would stop a chain of about 45 operators, so
-  the module lifts it through a private protobuf call, **for the whole process**.
-  Where that call is missing (Alpine, whose protobuf is pure Python; or a later
-  release), such queries get a `parse_error`. Lifted, deep input can crash protobuf
-  in threads with a small stack: before 7.34 at 1 MiB, hence the floor; since then
-  below about 192 KiB.
+  protobuf's limit of 100 messages would stop a chain of about 45 operators. Only
+  when a query hits it, the module lifts it through a private protobuf call, parses
+  again and restores it. The call works on the whole process: in that moment, other
+  protobuf data decoded in another thread is not protected either. Where the call is
+  missing (Alpine, whose protobuf is pure Python; or a later release), such queries
+  get a `parse_error`. Lifted, deep input can crash protobuf in threads with a small
+  stack: before 7.34 at 1 MiB, hence the floor; since then below about 192 KiB.
 - **More than 255 operator characters in a row are refused**, before parsing, also in a
   comment or string (a long `-----` line). PostgreSQL's scanner reads the rest of
   such a run again at each comment or sign in it: 1 MiB of `/**/` would take minutes

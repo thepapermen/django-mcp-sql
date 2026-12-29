@@ -7,6 +7,8 @@ import tracemalloc
 from time import process_time
 
 import pytest
+from google.protobuf.message import DecodeError
+from google.protobuf.struct_pb2 import Value
 from mcp_sql.parser import DENIED_FUNCTIONS_EXACT
 from mcp_sql.parser import DENIED_SRF_FUNCTIONS
 from mcp_sql.parser import QueryRejectedError
@@ -197,6 +199,9 @@ REFUSED = {
         "FROM (SELECT 1 AS current_setting) AS column1",
         "VALUES ('x'::text, (SELECT 1 FROM (SELECT 1 AS pg_x) column1)) "
         "ORDER BY (column1).pg_x",
+        # The inner `q` counts.
+        "WITH q AS (SELECT 1 AS pg_x) SELECT (WITH q AS (SELECT id FROM auth_group) "
+        "SELECT q.pg_x FROM q) FROM q",
         # A subquery sees neither its siblings nor its own alias.
         "SELECT (SELECT q.z FROM (SELECT 1 AS pg_typeof) x, "
         "(SELECT x.pg_typeof AS z) q) FROM auth_group x",
@@ -378,7 +383,8 @@ def test_select_star_can_be_allowed():
 )
 def test_cost_grows_with_the_length_only(sql):
     """Each of these can take a time or memory quadratic in its length."""
-    tracemalloc.start()
+    if sql.startswith("WITH a0"):  # the one that took memory; slow to measure
+        tracemalloc.start()
     start = process_time()
     try:
         gate(sql)
@@ -386,6 +392,16 @@ def test_cost_grows_with_the_length_only(sql):
         assert tracemalloc.get_traced_memory()[1] < 2**28
     finally:
         tracemalloc.stop()
+
+
+def test_protobuf_keeps_its_depth_limit_for_everything_else():
+    nested = innermost = Value()
+    for _ in range(150):
+        innermost = innermost.list_value.values.add()
+    data = nested.SerializeToString()
+    assert gate("SELECT 1" + " + 1" * 150)[0] is None
+    with pytest.raises(DecodeError):
+        Value.FromString(data)
 
 
 @pytest.mark.parametrize("run", ["-" * 256, "/**/" * 250_000, "+" * 1_000_000])

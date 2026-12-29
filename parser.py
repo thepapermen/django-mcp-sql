@@ -1,8 +1,8 @@
 """The query gate: PostgreSQL's own grammar (libpg_query, through postgast) and
 the checks on its tree. No DB, no Django. See `docs/architecture.md`."""
 
-import contextlib
 import re
+import threading
 from collections import defaultdict
 from collections.abc import Callable
 from collections.abc import Collection
@@ -18,6 +18,7 @@ from typing import Any
 from typing import NoReturn
 from typing import TypeAlias
 
+from google.protobuf.message import DecodeError
 from google.protobuf.message import Message
 from mcp_sql.schemas import OutcomeReason
 
@@ -26,13 +27,16 @@ from mcp_sql.schemas import OutcomeReason
 postgast: Any = import_module("postgast")
 pb: Any = import_module("postgast.pg_query_pb2")
 
-# protobuf reads at most 100 nested messages, about 45 chained operators; this
-# lifts it, for the whole process. libpg_query checks the depth itself. Not a
-# public API; without it, deeper queries are refused.
-with contextlib.suppress(ImportError, AttributeError):
+# protobuf reads at most 100 nested messages, about 45 chained operators. This lifts
+# it, for the whole process: see `_parse_tree`. Not a public API; without it, deeper
+# queries are refused.
+try:
     from google._upb import _message
 
-    _message.SetAllowOversizeProtos(True)  # noqa: FBT003
+    _allow_deep_messages: Any = _message.SetAllowOversizeProtos
+except (ImportError, AttributeError):
+    _allow_deep_messages = None
+_DEEP_PARSE = threading.Lock()
 
 DENIED_FUNCTIONS_EXACT: frozenset[str] = frozenset(
     {
@@ -295,9 +299,25 @@ def _parse(sql: str) -> list[Message]:
             "`-----`), also inside a comment or string: shorten the line",
         )
     try:
-        return list(postgast.parse(sql).stmts)
+        return list(_parse_tree(sql).stmts)
     except Exception as exc:  # a syntax error, too deep, not UTF-8, ...
         raise QueryRejectedError(OutcomeReason.PARSE_ERROR, str(exc)) from exc
+
+
+def _parse_tree(sql: str) -> Any:
+    """Lift protobuf's limit only while reading a deep tree: it protects whatever else
+    the process decodes. libpg_query checks the depth of ours."""
+    try:
+        return postgast.parse(sql)
+    except DecodeError:
+        if _allow_deep_messages is None:
+            raise
+    with _DEEP_PARSE:
+        _allow_deep_messages(True)  # noqa: FBT003
+        try:
+            return postgast.parse(sql)
+        finally:
+            _allow_deep_messages(False)  # noqa: FBT003
 
 
 def _statement_text(raw_sql: str, statement: Message) -> str:
@@ -574,9 +594,6 @@ def _item_columns(item: Any, walk: _Walk) -> Columns:
 def _output_columns(query: Any) -> Columns:
     while query.op != pb.SETOP_NONE:
         query = query.larg
-    if query.values_lists:
-        width = len(query.values_lists[0].list.items)
-        return frozenset(f"column{i + 1}" for i in range(width))
     return frozenset(
         item.res_target.name or _output_name(item.res_target.val)
         for item in query.target_list

@@ -330,13 +330,13 @@ def _reject(  # noqa: PLR0913
     client_ip: str | None,
     client_redirect: str,
 ) -> QueryResult:
-    """Audit + structure a query the parser refused. Any other error in the parser
-    is a bug: logged and audited too, then raised."""
+    """Audit + structure a query the parser refused. Any other error up to there is
+    a bug or a settings mistake: logged and audited too, then raised."""
     if isinstance(exc, QueryRejectedError):
         reason, error = exc.reason, exc.detail
     else:
         reason, error = OutcomeReason.PARSE_ERROR, f"Unexpected error: {exc!r}"
-        logger.error("Unexpected error in the MCP SQL parser", exc_info=exc)
+        logger.error("MCP query failed before it ran", exc_info=exc)
     _audit_safely(
         user=user,
         profile=profile.name,
