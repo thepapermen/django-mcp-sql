@@ -187,6 +187,11 @@ REFUSED = {
         "SELECT (SELECT public.g.pg_typeof FROM (SELECT 1 AS pg_typeof) g) "
         "FROM auth_group g",
         "SELECT x.pg_x FROM auth_group JOIN auth_permission USING (id) AS x",
+        # A subquery sees neither its siblings nor its own alias.
+        "SELECT (SELECT q.z FROM (SELECT 1 AS pg_typeof) x, "
+        "(SELECT x.pg_typeof AS z) q) FROM auth_group x",
+        "SELECT (SELECT x.z FROM (SELECT x.pg_typeof AS z, 1 AS pg_typeof) x) "
+        "FROM auth_group x",
         "SELECT (SELECT (s).current_setting FROM (SELECT 1 AS current_setting) s) "
         "FROM (SELECT 'server_version'::text AS s) o",
         "SELECT (WITH c AS (SELECT (s).current_setting "
@@ -329,6 +334,9 @@ def test_select_star_can_be_allowed():
         # `c` is a column of `s`, which the star hides.
         "SELECT (c).current_setting FROM (SELECT (z).* FROM (SELECT 1, "
         "'server_version'::text AS c) z) s(a), (SELECT 1 AS current_setting) c",
+        "SELECT (SELECT (column2).current_setting FROM (VALUES (r.*)) v, "
+        "(SELECT 1 AS current_setting) column2) "
+        "FROM (SELECT 1, 'server_version'::text) r",
     ):
         assert gate(sql, ban=False)[0] == OutcomeReason.DISALLOWED_FUNCTION
 
@@ -345,8 +353,12 @@ def test_select_star_can_be_allowed():
             ",".join(f"1 AS a{i}" for i in range(9_000)),
             ",".join(f"c AS c{i}" for i in range(9_000)),
         ),
+        "SELECT {} FROM {}".format(
+            ",".join(f"(x).a{i}" for i in range(9_000)),
+            ",".join(f"(SELECT 1 AS a{i}) x" for i in range(9_000)),
+        ),
     ],
-    ids=["columns", "tables", "ctes", "cte-references"],
+    ids=["columns", "tables", "ctes", "cte-references", "rows"],
 )
 def test_cost_grows_with_the_length_only(sql):
     """Each of these took a time or memory quadratic in its length."""

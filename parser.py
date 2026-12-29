@@ -181,8 +181,6 @@ UNKNOWN: Columns = frozenset({None})
 # The CTEs in scope: those of a WITH by name, each with its position; how many of
 # them are visible; and the ones further out.
 Ctes: TypeAlias = tuple[dict[str, tuple[int, Message]], int, "Ctes"] | None
-# The columns of each FROM item by the names a query may call it, and all together.
-_Rows: TypeAlias = tuple[dict[str | Relation, Columns], set[str | None]]
 
 
 class QueryRejectedError(Exception):
@@ -236,7 +234,7 @@ def parse_and_validate(
     }
     _check_shape(walk)
     referenced = _check_tables(walk, allowed_tables)
-    calls = list(_calls_as_fields(walk))
+    calls = _calls_as_fields(walk)
     _check_functions(walk, calls)
     if ban_select_star:
         _check_whole_rows(walk, calls)
@@ -353,14 +351,12 @@ def _names(parts: Iterable[Message]) -> list[str | None]:
     return [p.string.sval if p.HasField("string") else None for p in parts]
 
 
-@dataclass(eq=False)
-class _Scope:
-    """A SELECT around a node, and the one around that."""
-
-    select: Message
-    outer: "_Scope | None"
-    # Filled on first use, by `_read_from`.
-    rows: "_Rows | None" = None
+def _is_star(node: Any) -> bool:
+    """`*`, `x.*` or `(x).*`."""
+    if not isinstance(node, pb.ColumnRef | pb.A_Indirection):
+        return False
+    parts = node.fields if isinstance(node, pb.ColumnRef) else node.indirection
+    return bool(parts[-1].HasField("a_star"))
 
 
 @dataclass
@@ -369,7 +365,6 @@ class _Walk:
     # Each table reference, with the CTE it names.
     tables: list[tuple[Message, Message | None]] = field(default_factory=list)
     projected: list[Message] = field(default_factory=list)
-    fields: list[tuple[Message, _Scope | None]] = field(default_factory=list)
     known: dict[Relation, Columns] = field(default_factory=dict)
     cte_at: dict[int, Message] = field(default_factory=dict)
     cte_columns: dict[int, Columns] = field(default_factory=dict)
@@ -379,19 +374,16 @@ class _Walk:
 
 
 def _walk(root: Message) -> _Walk:
-    """Visit every node, with the CTEs and the SELECTs it sees.
+    """Visit every node, with the CTEs it sees.
 
-    A CTE sees the ones before it and the SELECTs around its WITH; the SELECT the
-    WITH belongs to sees all of its CTEs."""
+    A CTE sees the ones before it; the SELECT its WITH belongs to sees them all."""
     walk = _Walk()
-    todo: list[tuple[Message, Ctes, _Scope | None, bool]] = [(root, None, None, False)]
+    todo: list[tuple[Message, Ctes, bool]] = [(root, None, False)]
     while todo:
-        node, ctes, scope, in_projection = todo.pop()
+        node, ctes, in_projection = todo.pop()
         walk.nodes.append(node)
-        if isinstance(node, pb.ColumnRef | pb.A_Indirection):
-            walk.fields.append((node, scope))
-            if in_projection and isinstance(node, pb.ColumnRef):
-                walk.projected.append(node)
+        if in_projection and isinstance(node, pb.ColumnRef):
+            walk.projected.append(node)
         elif isinstance(node, pb.RangeVar):
             cte = None if node.schemaname else _find_cte(node.relname, ctes)
             walk.tables.append((node, cte))
@@ -402,13 +394,12 @@ def _walk(root: Message) -> _Walk:
             own = [item.common_table_expr for item in node.with_clause.ctes]
             names = {cte.ctename: (i, cte) for i, cte in enumerate(own)}
             for i, cte in names.values():
-                todo.append((cte, (names, i, ctes), scope, in_projection))
+                todo.append((cte, (names, i, ctes), in_projection))
             ctes = (names, len(own), ctes) if own else ctes
-            scope = _Scope(node, scope)
         for member, child in _children(node):
             if not select or member != "with_clause":
                 projected = in_projection or (select and member == "target_list")
-                todo.append((child, ctes, scope, projected))
+                todo.append((child, ctes, projected))
     return walk
 
 
@@ -511,9 +502,7 @@ def _check_whole_rows(walk: _Walk, calls: list[tuple[str, str]]) -> None:
         if arg.HasField("column_ref")
     }
     stars = [r for r in walk.of(pb.ColumnRef) if r.location not in counted]
-    if any(r.fields[-1].HasField("a_star") for r in stars) or any(
-        i.indirection[-1].HasField("a_star") for i in walk.of(pb.A_Indirection)
-    ):
+    if any(map(_is_star, [*stars, *walk.of(pb.A_Indirection)])):
         _reject(star, "SELECT * is rejected; enumerate columns explicitly")
     for row, name in calls:
         if name in WHOLE_ROW_FUNCTIONS:
@@ -531,66 +520,48 @@ def _check_whole_rows(walk: _Walk, calls: list[tuple[str, str]]) -> None:
 # column `name`. The rest finds those; any doubt counts as a call.
 
 
-def _calls_as_fields(walk: _Walk) -> Iterator[tuple[str, str]]:
-    """Each `x.name` that may be a call, as `(x, name)`."""
-    for node, scope in walk.fields:
-        if isinstance(node, pb.ColumnRef):
-            *schema, row, name = [None, *_names(node.fields)]
-            if row and name:
-                key = (schema[-1], row) if schema and schema[-1] else row
-                if name not in _columns_of(key, scope, walk):
-                    yield row, name
-            continue
-        for index, name in enumerate(_names(node.indirection)):
-            if name and (index or name not in _row_columns(node, scope, walk)):
-                yield "(...)", name
+def _calls_as_fields(walk: _Walk) -> list[tuple[str, str]]:
+    """Each `x.name` that may be a call, as `(x, name)`.
+
+    `x` surely has the column if every FROM item called `x` has it, anywhere in the
+    query: which of them is visible does not matter then."""
+    rows = _rows(walk)
+    columns = frozenset().union(*set().union(*rows.values()))
+    fields: dict[tuple[str | Relation, str], None] = {}  # an ordered set
+    calls = []
+    for ref in walk.of(pb.ColumnRef):
+        *schema, row, name = [None, None, *_names(ref.fields)]
+        if row and name:
+            fields[(schema[-1], row) if schema[-1] else row, name] = None
+    for node in walk.of(pb.A_Indirection):
+        names = _names(node.indirection)
+        arg = _names(node.arg.column_ref.fields)
+        row, name = arg[0] if len(arg) == 1 else None, names[0]
+        # `(s).name`: `s` is a row unless some column may be called `s`.
+        if row and name and columns.isdisjoint({row, None}):
+            fields[row, name] = names[0] = None
+        calls += [("(...)", name) for name in names if name]
+    for key, name in fields:
+        if not all(name in found for found in rows.get(key, {UNKNOWN})):
+            calls.append((key if isinstance(key, str) else key[1], name))
+    return calls
 
 
-def _row_columns(node: Any, scope: _Scope | None, walk: _Walk) -> Columns:
-    """The columns of `s` in `(s).name`, if `s` is a row and not a column."""
-    names = _names(node.arg.column_ref.fields)
-    if len(names) != 1 or names[0] is None:
-        return UNKNOWN
-    outer = scope
-    while outer is not None:  # any column named `s`, even further out, comes first
-        if not _read_from(outer, walk)[1].isdisjoint({names[0], None}):
-            return UNKNOWN
-        outer = outer.outer
-    return _columns_of(names[0], scope, walk)
-
-
-def _columns_of(row: str | Relation, scope: _Scope | None, walk: _Walk) -> Columns:
-    """The columns of the nearest FROM item called `row` or `(schema, row)`."""
-    while scope is not None:
-        rows, _ = _read_from(scope, walk)
-        if row in rows:
-            return rows[row]
-        scope = scope.outer
-    return UNKNOWN
-
-
-def _read_from(scope: _Scope, walk: _Walk) -> _Rows:
-    if scope.rows is not None:
-        return scope.rows
-    rows, everything = scope.rows = {}, set()
-    todo: list[Any] = [_unwrap(item) for item in scope.select.from_clause]
-    while todo:
-        item = todo.pop()
-        if isinstance(item, pb.RangeTableSample):
-            todo.append(_unwrap(item.relation))
-            continue
-        name, columns = item.alias.aliasname, _item_columns(item, walk)
-        if isinstance(item, pb.JoinExpr) and not name:
-            todo += [_unwrap(item.larg), _unwrap(item.rarg)]
-            name = item.join_using_alias.aliasname
-            columns = columns if name else frozenset()
-        elif isinstance(item, pb.RangeVar) and not name:
-            name = item.relname
+def _rows(walk: _Walk) -> dict[str | Relation, set[Columns]]:
+    """The columns of the FROM items, by each name a query may call them."""
+    rows: dict[str | Relation, set[Columns]] = {}
+    for item in walk.of(pb.RangeVar | pb.RangeSubselect | pb.JoinExpr):
+        names: list[str | Relation] = [item.alias.aliasname]
+        if isinstance(item, pb.JoinExpr):
+            names.append(item.join_using_alias.aliasname)
+            names = [name for name in names if name]
+        elif isinstance(item, pb.RangeVar) and not names[0]:
+            names = [item.relname]
             if item.location not in walk.cte_at:
-                rows.setdefault((item.schemaname or "public", name), columns)
-        rows.setdefault(name, columns)
-        everything |= columns
-    return scope.rows
+                names.append((item.schemaname or "public", item.relname))
+        for name in names:
+            rows.setdefault(name, set()).add(_item_columns(item, walk))
+    return rows
 
 
 def _item_columns(item: Any, walk: _Walk) -> Columns:
@@ -616,8 +587,9 @@ def _output_columns(query: Any) -> Columns:
     while query.op != pb.SETOP_NONE:
         query = query.larg
     if query.values_lists:
-        width = len(query.values_lists[0].list.items)
-        return frozenset(f"column{i + 1}" for i in range(width))
+        values = [_unwrap(value) for value in query.values_lists[0].list.items]
+        names = {f"column{i + 1}" for i in range(len(values))}
+        return frozenset(names | ({None} if any(map(_is_star, values)) else set()))
     return frozenset(
         item.res_target.name or _output_name(item.res_target.val)
         for item in query.target_list

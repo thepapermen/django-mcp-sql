@@ -223,7 +223,7 @@ the tripwire alerts, it does not block. Revisit only if abuse patterns appear.
 
 `parser.py` reads SQL with [postgast](https://github.com/eddieland/postgast), a
 binding of [libpg_query](https://github.com/pganalyze/libpg_query): PostgreSQL
-18's own scanner and grammar, compiled as a C library: the gate decides on
+18's own scanner and grammar, compiled as a C library. The gate decides on
 PostgreSQL's reading of the query, not on another project's.
 
 - **The query is never rewritten.** What runs is the agent's text as written,
@@ -234,8 +234,9 @@ PostgreSQL's reading of the query, not on another project's.
   quote inside the string and run what follows as SQL.
 - **`x.name` can be a call.** PostgreSQL reads it as `name(x)` when `x` has no
   column `name`. A denied name is let through only if `x` surely has that column
-  (from the query itself, or from the model's fields), or if the function cannot
-  take `x` as its only argument (`version`, `has_*`).
+  (every FROM item called `x`, anywhere in the query, has it, going by the query
+  itself and the model's fields), or if the function cannot take `x` as its only
+  argument (`version`, `has_*`).
 - **An unqualified table is the one in `public`.** With a `db_table` in another
   schema (`analytics"."widget`), queries must name the schema. With tables found
   through a `search_path`, only the unqualified name is accepted.
@@ -246,6 +247,9 @@ PostgreSQL's reading of the query, not on another project's.
   protobuf crashes on deep input when the thread's stack is small: hence the floor.
 - **Other server versions read a few texts differently.** A newer one may know
   syntax the gate refuses; PostgreSQL 14 reads `1_000` as `1 AS _000`.
+- **UTF-8 databases are assumed.** Another encoding cuts names longer than 63 bytes
+  at another place, so such a name may mean another table; the role's grants still
+  apply.
 
 Why postgast 0.5, and not:
 
