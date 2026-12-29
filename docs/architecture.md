@@ -241,8 +241,8 @@ PostgreSQL's reading of the query, not on another project's.
   if `x` is a row that has the column. The reason: `x` may also be a column, with
   text that the query chose, and then the function gets that text. To rule this out,
   the gate would have to know every place a column can come from; in review, two
-  missed ones (a column behind `(r).*`, and `column1` of a bare `VALUES`) each let a
-  query run `current_setting`. `x.name` can only pass a whole row. Write `x.name`.
+  missed ones (a column behind `(r).*`, with `BAN_SELECT_STAR` off, and `column1` of
+  a bare `VALUES`) each let a query run `current_setting`. `x.name` can only pass a whole row. Write `x.name`.
 - **An unqualified table is the one in `public`.** With a `db_table` in another
   schema (`analytics"."widget`), queries must name the schema. With tables found
   through a `search_path`, only the unqualified name is accepted.
