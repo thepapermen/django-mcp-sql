@@ -243,8 +243,10 @@ PostgreSQL's reading of the query, not on another project's.
 - **Very deep queries are refused** (libpg_query's own check, at thousands of
   levels). protobuf's limit of 100 messages would stop a chain of some 50 `||`, so
   the module lifts it through a private protobuf call, **for the whole process**.
-  Should that call disappear, such queries get a `parse_error`. Before 7.34,
-  protobuf crashes on deep input when the thread's stack is small: hence the floor.
+  Where that call is missing (Alpine, whose protobuf is pure Python; or a later
+  release), such queries get a `parse_error`. Lifted, deep input can crash protobuf
+  in threads with a small stack: before 7.34 at 1 MiB, hence the floor; since then
+  at 128 KiB, but not at 160.
 - **Other server versions read a few texts differently.** A newer one may know
   syntax the gate refuses; PostgreSQL 14 reads `1_000` as `1 AS _000`.
 - **UTF-8 databases are assumed.** Another encoding cuts names longer than 63 bytes

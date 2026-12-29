@@ -3,6 +3,8 @@ the checks on its tree. No DB, no Django. See `docs/architecture.md`."""
 
 import contextlib
 import re
+from collections import defaultdict
+from collections.abc import Callable
 from collections.abc import Collection
 from collections.abc import Iterable
 from collections.abc import Iterator
@@ -10,6 +12,7 @@ from collections.abc import Mapping
 from collections.abc import MutableSequence
 from dataclasses import dataclass
 from dataclasses import field
+from functools import partial
 from importlib import import_module
 from typing import Any
 from typing import NoReturn
@@ -178,9 +181,6 @@ Relation: TypeAlias = tuple[str, str]
 # The columns of a FROM item. `None` among them: there may be more.
 Columns: TypeAlias = frozenset[str | None]
 UNKNOWN: Columns = frozenset({None})
-# The CTEs in scope: those of a WITH by name, each with its position; how many of
-# them are visible; and the ones further out.
-Ctes: TypeAlias = tuple[dict[str, tuple[int, Message]], int, "Ctes"] | None
 
 
 class QueryRejectedError(Exception):
@@ -378,38 +378,33 @@ def _walk(root: Message) -> _Walk:
 
     A CTE sees the ones before it; the SELECT its WITH belongs to sees them all."""
     walk = _Walk()
-    todo: list[tuple[Message, Ctes, bool]] = [(root, None, False)]
+    visible: dict[str, list[Message]] = defaultdict(list)  # the innermost one last
+    todo: list[tuple[Message | Callable[[], object], bool]] = [(root, False)]
     while todo:
-        node, ctes, in_projection = todo.pop()
+        node, in_projection = todo.pop()
+        if not isinstance(node, Message):
+            node()
+            continue
         walk.nodes.append(node)
         if in_projection and isinstance(node, pb.ColumnRef):
             walk.projected.append(node)
         elif isinstance(node, pb.RangeVar):
-            cte = None if node.schemaname else _find_cte(node.relname, ctes)
-            walk.tables.append((node, cte))
-            if cte is not None:
-                walk.cte_at[node.location] = cte
+            ctes = None if node.schemaname else visible.get(node.relname)
+            walk.tables.append((node, ctes[-1] if ctes else None))
+            if ctes:
+                walk.cte_at[node.location] = ctes[-1]
         select = isinstance(node, pb.SelectStmt)
-        if select:
-            own = [item.common_table_expr for item in node.with_clause.ctes]
-            names = {cte.ctename: (i, cte) for i, cte in enumerate(own)}
-            for i, cte in names.values():
-                todo.append((cte, (names, i, ctes), in_projection))
-            ctes = (names, len(own), ctes) if own else ctes
+        own = [i.common_table_expr for i in node.with_clause.ctes] if select else []
+        # Last in, first out: the CTEs in their order, the SELECT, the end of the WITH.
+        todo += [(visible[cte.ctename].pop, False) for cte in own]
         for member, child in _children(node):
             if not select or member != "with_clause":
                 projected = in_projection or (select and member == "target_list")
-                todo.append((child, ctes, projected))
+                todo.append((child, projected))
+        for cte in reversed(own):
+            todo.append((partial(visible[cte.ctename].append, cte), False))
+            todo.append((cte, in_projection))
     return walk
-
-
-def _find_cte(name: str, ctes: Ctes) -> Message | None:
-    while ctes is not None:
-        names, visible, ctes = ctes
-        position, cte = names.get(name, (visible, None))
-        if position < visible:
-            return cte
-    return None
 
 
 def _check_shape(walk: _Walk) -> None:
@@ -506,7 +501,7 @@ def _check_whole_rows(walk: _Walk, calls: list[tuple[str, str]]) -> None:
         _reject(star, "SELECT * is rejected; enumerate columns explicitly")
     for row, name in calls:
         if name in WHOLE_ROW_FUNCTIONS:
-            _reject(star, f"'{row}.{name}' calls a function on the whole row")
+            _reject(star, f"'{row}.{name}' may call a function on the whole row")
     aliases = {
         t.alias.aliasname if t.HasField("alias") else t.relname for t, _ in walk.tables
     }
@@ -526,13 +521,15 @@ def _calls_as_fields(walk: _Walk) -> list[tuple[str, str]]:
     `x` surely has the column if every FROM item called `x` has it, anywhere in the
     query: which of them is visible does not matter then."""
     rows = _rows(walk)
-    columns = frozenset().union(*set().union(*rows.values()))
-    fields: dict[tuple[str | Relation, str], None] = {}  # an ordered set
+    # A bare VALUES has columns too: its ORDER BY can name them.
+    values = [_output_columns(q) for q in walk.of(pb.SelectStmt) if q.values_lists]
+    columns = frozenset().union(*set().union(*rows.values()), *values)
+    fields: dict[tuple[str, str], None] = {}  # an ordered set
     calls = []
     for ref in walk.of(pb.ColumnRef):
-        *schema, row, name = [None, None, *_names(ref.fields)]
+        *_, row, name = [None, *_names(ref.fields)]
         if row and name:
-            fields[(schema[-1], row) if schema[-1] else row, name] = None
+            fields[row, name] = None
     for node in walk.of(pb.A_Indirection):
         names = _names(node.indirection)
         arg = _names(node.arg.column_ref.fields)
@@ -541,26 +538,23 @@ def _calls_as_fields(walk: _Walk) -> list[tuple[str, str]]:
         if row and name and columns.isdisjoint({row, None}):
             fields[row, name] = names[0] = None
         calls += [("(...)", name) for name in names if name]
-    for key, name in fields:
-        if not all(name in found for found in rows.get(key, {UNKNOWN})):
-            calls.append((key if isinstance(key, str) else key[1], name))
+    for row, name in fields:
+        if not all(name in found for found in rows.get(row, {UNKNOWN})):
+            calls.append((row, name))
     return calls
 
 
-def _rows(walk: _Walk) -> dict[str | Relation, set[Columns]]:
+def _rows(walk: _Walk) -> dict[str, set[Columns]]:
     """The columns of the FROM items, by each name a query may call them."""
-    rows: dict[str | Relation, set[Columns]] = {}
+    rows: dict[str, set[Columns]] = defaultdict(set)
     for item in walk.of(pb.RangeVar | pb.RangeSubselect | pb.JoinExpr):
-        names: list[str | Relation] = [item.alias.aliasname]
+        names = [item.alias.aliasname]
         if isinstance(item, pb.JoinExpr):
-            names.append(item.join_using_alias.aliasname)
-            names = [name for name in names if name]
-        elif isinstance(item, pb.RangeVar) and not names[0]:
-            names = [item.relname]
-            if item.location not in walk.cte_at:
-                names.append((item.schemaname or "public", item.relname))
+            names = [n for n in (*names, item.join_using_alias.aliasname) if n]
+        elif isinstance(item, pb.RangeVar):
+            names = [names[0] or item.relname]
         for name in names:
-            rows.setdefault(name, set()).add(_item_columns(item, walk))
+            rows[name].add(_item_columns(item, walk))
     return rows
 
 

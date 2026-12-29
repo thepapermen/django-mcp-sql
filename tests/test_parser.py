@@ -3,6 +3,7 @@
 through, and the text it sends. `test_sql_corpus.py` runs ~930 valid
 queries through it on a real PostgreSQL."""
 
+import tracemalloc
 from time import process_time
 
 import pytest
@@ -72,6 +73,7 @@ REFUSED = {
         "WITH a AS (INSERT INTO auth_group(name) VALUES ('x') RETURNING id) "
         "SELECT id FROM a",
         "WITH a AS (UPDATE auth_group SET name='x' RETURNING id) SELECT id FROM a",
+        "WITH a AS (DELETE FROM auth_group), a AS (SELECT 1) SELECT 1",
         "WITH a AS (MERGE INTO auth_group g USING auth_permission p ON g.id = p.id "
         "WHEN MATCHED THEN DELETE RETURNING g.id) SELECT id FROM a",
     ],
@@ -186,7 +188,14 @@ REFUSED = {
         "(SELECT 1 AS current_setting) s",
         "SELECT (SELECT public.g.pg_typeof FROM (SELECT 1 AS pg_typeof) g) "
         "FROM auth_group g",
-        "SELECT x.pg_x FROM auth_group JOIN auth_permission USING (id) AS x",
+        "SELECT (SELECT x.pg_typeof FROM auth_group JOIN auth_permission USING (id) "
+        "AS x) FROM (SELECT 1 AS pg_typeof) x",
+        # `column1` is the column of the VALUES.
+        "SELECT (VALUES ('server_version'::text) ORDER BY "
+        "((column1).current_setting)::int LIMIT 1) "
+        "FROM (SELECT 1 AS current_setting) AS column1",
+        "VALUES ('x'::text, (SELECT 1 FROM (SELECT 1 AS pg_x) column1)) "
+        "ORDER BY (column1).pg_x",
         # A subquery sees neither its siblings nor its own alias.
         "SELECT (SELECT q.z FROM (SELECT 1 AS pg_typeof) x, "
         "(SELECT x.pg_typeof AS z) q) FROM auth_group x",
@@ -336,7 +345,7 @@ def test_select_star_can_be_allowed():
         "'server_version'::text AS c) z) s(a), (SELECT 1 AS current_setting) c",
         "SELECT (SELECT (column2).current_setting FROM (VALUES (r.*)) v, "
         "(SELECT 1 AS current_setting) column2) "
-        "FROM (SELECT 1, 'server_version'::text) r",
+        "FROM (SELECT 1 AS a, 'server_version'::text AS b) r",
     ):
         assert gate(sql, ban=False)[0] == OutcomeReason.DISALLOWED_FUNCTION
 
@@ -345,7 +354,9 @@ def test_select_star_can_be_allowed():
     "sql",
     [
         "SELECT {} FROM (SELECT {}) q".format("q.a," * 9_000 + "1", "1," * 9_000 + "1"),
-        "SELECT {} FROM {}".format("z.a," * 9_000 + "1", "auth_group," * 9_000 + "q"),
+        "SELECT {} FROM {}".format(
+            "z.a," * 9_000 + "1", "auth_group," * 9_000 + "auth_group"
+        ),
         "WITH {} SELECT {}".format(
             ",".join(f"a{i} AS (SELECT 1)" for i in range(9_000)), "(SELECT 1 FROM a0)"
         ),
@@ -357,14 +368,23 @@ def test_select_star_can_be_allowed():
             ",".join(f"(x).a{i}" for i in range(9_000)),
             ",".join(f"(SELECT 1 AS a{i}) x" for i in range(9_000)),
         ),
+        "SELECT (WITH a AS (SELECT 1) " * 900
+        + "SELECT 1 FROM auth_group"
+        + ",auth_group" * 50_000
+        + ")" * 900,
     ],
-    ids=["columns", "tables", "ctes", "cte-references", "rows"],
+    ids=["columns", "tables", "ctes", "cte-references", "rows", "nested-ctes"],
 )
 def test_cost_grows_with_the_length_only(sql):
-    """Each of these took a time or memory quadratic in its length."""
+    """Each of these can take a time or memory quadratic in its length."""
+    tracemalloc.start()
     start = process_time()
-    gate(sql)
-    assert process_time() - start < 10
+    try:
+        gate(sql)
+        assert process_time() - start < 20
+        assert tracemalloc.get_traced_memory()[1] < 2**28
+    finally:
+        tracemalloc.stop()
 
 
 def test_unknown_columns_make_a_call():
