@@ -96,8 +96,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   `SELECT` calling a `SECURITY DEFINER` function that writes could change data
   and commit it. Such a call now fails with "cannot execute … in a read-only
   transaction", as does any function that writes to tables or advances a
-  sequence. `mcp_sql_smoke` used to pass without this; it now checks the
-  read-only transaction and the role's rights separately.
+  sequence. Large objects are covered from PostgreSQL 16 on. `mcp_sql_smoke`
+  used to pass without this; it now checks the read-only transaction and the
+  role's write rights on every declared table separately.
 - **`MCPAuthRejectionLog` rows of `/mcp/sql/` were lost under
   `ATOMIC_REQUESTS`.** With `ATOMIC_REQUESTS=True` on the alias holding the
   audit tables, every denial of a known user (removed MFA, revoked profile,

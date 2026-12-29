@@ -377,14 +377,13 @@ Expected output:
 ```
 Read path ok: SET LOCAL ROLE + 4 GUCs + read-only verified, SELECT FROM auth_permission ok
 Audit table mcp_sql_mcpquerylog unreadable (pgcode=42501) — 0002_revoke_audit_grants is in effect.
-No write rights on auth_permission for mcp_readonly_role
+No write rights for mcp_readonly_role (tables checked: 1)
 Write attempt rejected as expected: InternalError (pgcode=25006)
 ```
 
-The last two lines check the two write guards separately: the role's rights and
-the read-only transaction. The command fails if either is missing, including
-when a write is rejected with `42501` (insufficient privilege) instead of
-`25006`: the transaction was then not read-only.
+The last two lines check the two write guards separately: the role's rights on
+every table in the profile's `ALLOWED_MODELS`, and the read-only transaction
+(tried with a temporary table). The command fails if either is missing.
 
 If `MCP_READONLY_DATABASE_URL` is not set, the command writes a friendly
 "skipping smoke check" message and exits 0.

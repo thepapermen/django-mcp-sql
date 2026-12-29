@@ -612,9 +612,10 @@ OAUTH2_PROVIDER = {
 - **`REFRESH_TOKEN_EXPIRE_SECONDS`** is django-oauth-toolkit's own idle limit,
   for every OAuth client in the project: a sign-in left unused that long after
   its last access token expired is over. It may be shorter than the cap. It is
-  also how long `python manage.py cleartokens` keeps replaced refresh tokens,
-  so if you run that on a schedule, a second use of an older one is still
-  refused but no longer revokes the sign-in. At `0` there is no idle limit and
+  also how long `python manage.py cleartokens` keeps replaced refresh tokens.
+  If you run that on a schedule, a stolen token is only noticed within this
+  time: when the owner comes back later, their old token is refused, but the
+  thief's sign-in goes on until the cap or the owner's logout. At `0` there is no idle limit and
   `cleartokens` never deletes replaced tokens, so the table keeps growing.
 - Clients that registered while refresh tokens were off may need to be added
   again before they use them.

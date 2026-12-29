@@ -17,8 +17,7 @@ from mcp_sql.executor import verify_column_rights
 from mcp_sql.session import enter_readonly_session
 from mcp_sql.session import session_drift
 
-# The read-only transaction rejects a write before PG looks at grants; the
-# grants are what keeps the audit table unreadable.
+# What a write in the read-only transaction must be rejected with.
 PGCODE_READ_ONLY_SQL_TRANSACTION = "25006"
 AUDIT_TABLE = "mcp_sql_mcpquerylog"
 
@@ -107,8 +106,8 @@ class Command(BaseCommand):
         table = options["table"] or self._first_whitelisted_table(profile)
         self._verify_read_path(profile, table)
         self._verify_audit_unreadable(profile)
-        self._verify_no_write_grant(profile, table)
-        self._verify_write_rejected(profile, table)
+        self._verify_no_write_grants(profile, table)
+        self._verify_write_rejected(profile)
 
     @staticmethod
     def _smoke_profile(name: str | None) -> Profile:
@@ -250,40 +249,46 @@ class Command(BaseCommand):
         )
         raise CommandError(msg)
 
-    def _verify_no_write_grant(self, profile: Profile, table: str) -> None:
-        """The other half of the write guard, which `_verify_write_rejected`
-        cannot see: PG raises the read-only error first."""
+    def _verify_no_write_grants(self, profile: Profile, table: str) -> None:
+        """The role may write to no declared table (nor `table`). Checked apart
+        from `_verify_write_rejected`, which would pass without this."""
+        tables = sorted({table, *grants.declared_tables(profile).values()})
+        writable = []
         with connections[mcp_sql_settings.DB_ALIAS].cursor() as cur:
-            cur.execute(
-                # A right on single columns does not count as one on the table.
-                "SELECT has_any_column_privilege(%(role)s, %(table)s, "
-                "'INSERT, UPDATE') OR has_table_privilege(%(role)s, %(table)s, "
-                "'DELETE, TRUNCATE')",
-                {"role": profile.role, "table": f'"{table}"'},
-            )
-            (writable,) = cur.fetchone()
+            for name in tables:
+                cur.execute(
+                    # A right on single columns does not count as one on the table.
+                    "SELECT has_any_column_privilege(%(role)s, %(table)s, "
+                    "'INSERT, UPDATE') OR has_table_privilege(%(role)s, %(table)s, "
+                    "'DELETE, TRUNCATE')",
+                    {"role": profile.role, "table": f'"{name}"'},
+                )
+                if cur.fetchone() == (True,):
+                    writable.append(name)
         if writable:
             msg = (
-                f"SECURITY ALARM: {profile.role} has write rights on {table}. "
-                "mcp_sql_grants only ever grants SELECT; revoke the rest."
+                f"SECURITY ALARM: {profile.role} has write rights on "
+                f"{', '.join(writable)}. mcp_sql_grants only ever grants SELECT; "
+                "revoke the rest."
             )
             raise CommandError(msg)
         self.stdout.write(
-            self.style.SUCCESS(f"No write rights on {table} for {profile.role}")
+            self.style.SUCCESS(
+                f"No write rights for {profile.role} (tables checked: {len(tables)})"
+            )
         )
 
-    def _verify_write_rejected(self, profile: Profile, table: str) -> None:
+    def _verify_write_rejected(self, profile: Profile) -> None:
         try:
             with (
                 transaction.atomic(using=mcp_sql_settings.DB_ALIAS),
                 connections[mcp_sql_settings.DB_ALIAS].cursor() as cur,
             ):
                 enter_readonly_session(cur, role=profile.role)
-                cur.execute(f'INSERT INTO "{table}" DEFAULT VALUES')
-                # INSERT did not raise. Force rollback so any side effect (in
-                # case the readonly guard is bypassed AND grants are
-                # misconfigured AND no NOT NULL columns block the row) is
-                # discarded before we surface the alarm.
+                # Not an INSERT into a declared table: on a view PG checks the
+                # role's rights first, and the read-only state would stay untested.
+                cur.execute("CREATE TEMP TABLE mcp_sql_smoke_probe ()")
+                # Not rejected: discard it before raising the alarm.
                 transaction.set_rollback(True, using=mcp_sql_settings.DB_ALIAS)
         except DatabaseError as exc:
             code = pgcode(exc)
@@ -304,9 +309,7 @@ class Command(BaseCommand):
             )
             raise CommandError(msg) from exc
         msg = (
-            "SECURITY ALARM: write to a whitelisted table was NOT rejected "
-            "after enter_readonly_session. Verify role_setup.sql was applied, "
-            "the SET LOCAL guards in session.py match it, and "
-            "mcp_sql_grants --apply did NOT grant INSERT."
+            "SECURITY ALARM: a write was NOT rejected after "
+            "enter_readonly_session: the transaction is not read-only."
         )
         raise CommandError(msg)

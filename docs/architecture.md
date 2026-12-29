@@ -669,8 +669,10 @@ The load-bearing invariants and footguns, grouped by layer:
   affects transactions started later. It is the second layer behind the role's
   SELECT-only rights, and the only one that stops a `SECURITY DEFINER` function
   (which runs with its owner's rights, and which every role may call by
-  default) from writing to tables. It does not cover what a function does
-  outside the transaction, e.g. through `dblink`.
+  default) from writing to tables. PostgreSQL's read-only mode is about tables
+  and sequences: a function can still write to temporary tables that already
+  exist, send a `NOTIFY`, act outside the transaction (e.g. through `dblink`)
+  and, before PostgreSQL 16, write large objects.
 - **Only `SET LOCAL`, never bare `SET`.** Library-wide invariant: every SQL
   `SET` issued by `mcp_sql` code (runtime read path AND bootstrap script)
   uses `SET LOCAL` inside an explicit transaction. Deployments commonly
@@ -683,7 +685,7 @@ The load-bearing invariants and footguns, grouped by layer:
   sends after the revert). A bare `SET` modifies session scope, is NOT
   popped at commit, and would persist on the reused backend as pgbouncer
   hands it to the next client. The only SQL `SET`s in the library are:
-  `session.py` (`SET LOCAL ROLE` + four `SET LOCAL <guc>` lines — the
+  `session.py` (`SET LOCAL ROLE` + five `SET LOCAL <guc>` lines — the
   runtime read path), and `sql/role_setup.sql` (`SET LOCAL
   mcp_sql.app_role` inside an explicit `BEGIN ... COMMIT` — the
   bootstrap path). The four `ALTER ROLE mcp_readonly_role SET …` lines

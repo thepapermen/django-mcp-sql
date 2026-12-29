@@ -51,38 +51,63 @@ class TestWriteGuards:
     missing."""
 
     TABLE = "mcp_sql_testapp_widget"
+    VIEW = "smoke_probe_view"
 
     @pytest.fixture(autouse=True)
-    def _on_the_default_alias(self, settings):
-        settings.MCP_SQL = {**settings.MCP_SQL, "DB_ALIAS": "default"}
+    def _healthy_install(self, settings):
+        """The whole command on the default connection, with SELECT granted."""
+        profile = {
+            **settings.MCP_SQL["PROFILES"]["default"],
+            "ALLOWED_MODELS": ["mcp_sql_testapp.Widget", "auth.Permission"],
+        }
+        settings.MCP_SQL = {
+            **settings.MCP_SQL,
+            "DB_ALIAS": "default",
+            "PROFILES": {"default": profile},
+        }
+        with connection.cursor() as cur:
+            cur.execute(
+                f"CREATE VIEW {self.VIEW} AS SELECT id FROM {self.TABLE}"  # noqa: S608
+            )
+            for name in (self.TABLE, "auth_permission", self.VIEW):
+                cur.execute(f"GRANT SELECT ON {name} TO mcp_readonly_role")
 
-    def _check(self, name):
-        getattr(Command(stdout=io.StringIO()), name)(
-            Command._smoke_profile(None), self.TABLE
-        )
+    @staticmethod
+    def _smoke(table):
+        out = io.StringIO()
+        call_command("mcp_sql_smoke", table=table, stdout=out)
+        return out.getvalue()
 
-    def test_both_hold(self):
-        self._check("_verify_no_write_grant")
-        self._check("_verify_write_rejected")
+    @pytest.mark.parametrize("table", [TABLE, VIEW])
+    def test_a_healthy_install_passes(self, table):
+        assert "Write attempt rejected as expected" in self._smoke(table)
 
     @pytest.mark.parametrize(
-        "right", ["INSERT", "UPDATE", "DELETE", "TRUNCATE", "UPDATE (id)"]
+        ("right", "table"),
+        [
+            ("INSERT", TABLE),
+            ("UPDATE", TABLE),
+            ("DELETE", TABLE),
+            ("TRUNCATE", TABLE),
+            ("UPDATE (id)", TABLE),
+            ("INSERT", "auth_permission"),  # declared, but not the one read
+        ],
     )
-    def test_a_write_right_is_an_alarm(self, right):
+    def test_a_write_right_is_an_alarm(self, right, table):
         with connection.cursor() as cur:
-            cur.execute(f"GRANT {right} ON {self.TABLE} TO mcp_readonly_role")
-        with pytest.raises(CommandError, match="has write rights"):
-            self._check("_verify_no_write_grant")
+            cur.execute(f"GRANT {right} ON {table} TO mcp_readonly_role")
+        with pytest.raises(CommandError, match=f"has write rights on {table}"):
+            self._smoke(self.TABLE)
 
     def test_a_read_write_transaction_is_an_alarm(self, monkeypatch):
-        """What the check used to accept: only the missing right stops it."""
-        monkeypatch.setattr(
-            mcp_sql_smoke,
-            "enter_readonly_session",
-            lambda cur, *, role: cur.execute(f"SET LOCAL ROLE {role}"),
-        )
+        def role_only(cur, *, role):
+            cur.execute(f"SET LOCAL ROLE {role}")
+
+        monkeypatch.setattr(mcp_sql_smoke, "enter_readonly_session", role_only)
         with pytest.raises(CommandError, match="not read-only"):
-            self._check("_verify_write_rejected")
+            Command(stdout=io.StringIO())._verify_write_rejected(
+                Command._smoke_profile(None)
+            )
 
 
 class TestFirstWhitelistedTable:

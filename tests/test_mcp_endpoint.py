@@ -309,6 +309,12 @@ class TestMcpEndpointAuthGate:
         assert response.status_code in {HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN}
 
 
+def test_endpoint_is_non_atomic_on_every_alias():
+    """Not only `default`: a router may send the audit tables elsewhere."""
+    for url in (reverse("mcp_sql_endpoint"), "/mcp/sql"):
+        assert "some_other_alias" in resolve(url).func._non_atomic_requests
+
+
 @pytest.mark.django_db(transaction=True)
 def test_gate_denial_row_survives_atomic_requests(
     mcp_access_token, mcp_mfa_off, monkeypatch
