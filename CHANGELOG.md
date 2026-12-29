@@ -32,6 +32,28 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   the project, so users consent once per `ACCESS_TOKEN_EXPIRE_SECONDS` (6 h).
 - **The curated `mcp-sql` client now shows the consent page** (migration
   `0014`), like every other client.
+- **Breaking:** a model listed twice in one profile's `ALLOWED_MODELS` now stops
+  startup with an error naming it. Remove the duplicate before upgrading.
+- `describe_table` lists database column names (`owner_id`), not Django field
+  names (`owner`), and no longer lists fields inherited from a parent model with
+  its own table: a query on the table cannot use those names.
+- `mcp_sql_grants` also reports and revokes column-level SELECT grants made by
+  hand to a profile's role on an undeclared table, or on a hidden column of a
+  restricted one. On a table declared as a whole they add no right and are left
+  alone. REVOKE statements are printed before GRANTs.
+- `run_query` now applies all parser checks to the exact SQL it sends to
+  PostgreSQL, not only to the SQL it received.
+- More functions that run SQL text given to them, or read tables the query does
+  not name, are on the deny list: `ts_stat`, `ts_rewrite`, `schema_to_xml*`,
+  `database_to_xml*`, `crosstab` / `crosstabN` / `crosstab_*`, `connectby` and
+  `xpath_table`.
+- The deny list also covers a function called on a value in parentheses,
+  `(value).name`, which PostgreSQL reads as `name(value)`.
+- The `SELECT *` ban also covers built-in functions that return the whole row when
+  written `alias.name`, such as `t.to_jsonb`. `alias.pg_*` is refused too.
+- A table named with its schema, one read inside a `WITH` query of the same name,
+  and one whose quoted name differs only in case are no longer taken for that
+  `WITH` query, so the table whitelist applies to them.
 
 ### Added
 
@@ -40,6 +62,23 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   `OAUTH2_PROVIDER["REFRESH_TOKEN_REUSE_PROTECTION"] = True`. Migration `0013`
   adds the table that records each consent. See `docs/oauth.md` → "Refresh
   tokens (opt-in)".
+- **Column rights.** An `ALLOWED_MODELS` entry may limit the readable columns
+  of its table by Django field name: `("app.Model", {"fields": ["id", "name"]})`.
+  Plain entries behave as before.
+  - `{"exclude": ["secret"]}` is also accepted but not recommended: a column added
+    later becomes readable at the next `--apply`. It is unsafe for tables holding
+    sensitive data and used at the operator's own risk.
+  - `mcp_sql_grants --apply` issues `GRANT SELECT (col, ...)`, so PostgreSQL
+    itself refuses every other column. Drift is reported per column, and a
+    whole-table grant on a restricted table is drift.
+  - Until the grants step has run, `run_query` refuses every query of a profile
+    whose role can still read more of a restricted table than declared
+    (`misconfigured`, audited). Run `--apply` in every deploy that changes a rule
+    or the fields of a model under `exclude`; the order matters, see "Deploy order"
+    in `docs/architecture.md`. `mcp_sql_smoke` runs the same check.
+  - `describe_table` lists only the readable columns of a restricted table.
+  - See `docs/architecture.md` "Column rights" for what this does not protect
+    against.
 
 ### Fixed
 
@@ -65,6 +104,15 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   dead session, wrong scope or application, inactive account) was rolled back
   together with the 401. The endpoint is now non-atomic on every alias, like
   the tool surfaces.
+- `mcp_sql_grants` sees grants on materialized views: they were granted again on
+  every `--apply` and never revoked. It also sees tables that the search path
+  finds outside the schema `public`.
+- `mcp_sql_grants --apply` is all or nothing: when one profile fails, no
+  profile's grants change. Earlier profiles used to stay changed, unreported. It
+  also fails, instead of reporting success, when a right is still there after the
+  REVOKE, for example because another role granted it.
+- A query with an unfinished quote, or one sqlglot fails to read or write back, is
+  now a `parse_error` with an audit row instead of an unaudited server error.
 
 ## 0.1.0b6 - 2026-11-09
 

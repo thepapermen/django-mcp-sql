@@ -145,6 +145,49 @@ class TestAllowedModelsShape:
         with pytest.raises(ImproperlyConfigured, match="app_label.ModelName"):
             validate_mcp_sql_settings(_cfg(ALLOWED_MODELS=[entry]))
 
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            "auth.User",
+            ("auth.User", {"exclude": ["password"]}),
+            ("auth.User", {"fields": ("id", "username")}),
+        ],
+    )
+    def test_well_formed_entry_accepted(self, entry):
+        validate_mcp_sql_settings(_cfg(ALLOWED_MODELS=["auth.Permission", entry]))
+
+    @pytest.mark.parametrize(
+        "entry, message",
+        [
+            (("auth.User", {"fields": ["id"], "exclude": ["password"]}), "exactly one"),
+            (("auth.User", {}), "exactly one"),
+            (("auth.User", {"excludes": ["password"]}), "exactly one"),
+            (("auth.User", ["password"]), "exactly one"),
+            (("auth.User", {"exclude": []}), "non-empty list"),
+            (("auth.User", {"exclude": "password"}), "non-empty list"),
+            (("auth.User", {"exclude": [1]}), "non-empty list"),
+            (("auth.User", {"exclude": [""]}), "non-empty list"),
+            (("auth.User",), "must be 'app_label.ModelName' or"),
+            (
+                ("auth.User", {"exclude": ["a"]}, "x"),
+                "must be 'app_label.ModelName' or",
+            ),
+            (None, "must be 'app_label.ModelName' or"),
+            ((None, {"exclude": ["a"]}), "must match 'app_label.ModelName'"),
+            (("auth", {"exclude": ["a"]}), "must match 'app_label.ModelName'"),
+        ],
+    )
+    def test_malformed_column_rule_rejected(self, entry, message):
+        with pytest.raises(ImproperlyConfigured, match=message):
+            validate_mcp_sql_settings(_cfg(ALLOWED_MODELS=[entry]))
+
+    @pytest.mark.parametrize(
+        "second", ["auth.User", "auth.USER", ("auth.User", {"exclude": ["password"]})]
+    )
+    def test_model_listed_twice_rejected(self, second):
+        with pytest.raises(ImproperlyConfigured, match="more than once"):
+            validate_mcp_sql_settings(_cfg(ALLOWED_MODELS=["auth.User", second]))
+
 
 class TestTopLevelInvariants:
     """The cross-field / numeric guards on the top-level settings dict, above

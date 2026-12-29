@@ -2,6 +2,7 @@
 no Django imports). See `docs/architecture.md` for design /
 "Watch out" / parser-check ordering rules."""
 
+import string
 from dataclasses import dataclass
 
 import sqlglot
@@ -37,6 +38,22 @@ DENIED_FUNCTIONS_EXACT: frozenset[str] = frozenset(
         "table_to_xml_and_xmlschema",
         "cursor_to_xml",
         "cursor_to_xmlschema",
+        # The same for every table of a schema or database.
+        "schema_to_xml",
+        "schema_to_xmlschema",
+        "schema_to_xml_and_xmlschema",
+        "database_to_xml",
+        "database_to_xmlschema",
+        "database_to_xml_and_xmlschema",
+        # These run SQL text too. From `crosstab` on: `tablefunc` and `xml2`.
+        "ts_stat",
+        "ts_rewrite",
+        "crosstab",
+        "crosstab2",
+        "crosstab3",
+        "crosstab4",
+        "connectby",
+        "xpath_table",
         # Server-state / identity leaks. PG returns version banners, role
         # names, and network topology via these built-ins — useful for an
         # attacker doing reconnaissance about what role the executor runs
@@ -97,7 +114,13 @@ DENIED_BARE_KEYWORDS: frozenset[str] = frozenset(
 # opt-out: there is no allowlist today, since an agent doing exploration of
 # whitelisted business tables does not need any of them. Revisit if a
 # legitimate use case appears.
-DENIED_FUNCTIONS_PREFIX: tuple[str, ...] = ("dblink_", "lo_", "pg_", "has_")
+DENIED_FUNCTIONS_PREFIX: tuple[str, ...] = (
+    "dblink_",
+    "lo_",
+    "pg_",
+    "has_",
+    "crosstab_",
+)
 # Set-returning functions (SRFs). In a FROM clause these are caught by the
 # empty-name `exp.Table` guard in `_check_tables`; in the PROJECTION they are
 # not, and they fan one input row out to many — `generate_series` is the
@@ -132,6 +155,31 @@ DENIED_SRF_FUNCTIONS: frozenset[str] = frozenset(
         "jsonb_populate_recordset",
     }
 )
+# Built-ins that return the whole row when written `alias.name`, which PostgreSQL
+# reads as `name(alias)`. Left out, as ordinary column names: `name`, and `min` /
+# `max` (PostgreSQL 18).
+WHOLE_ROW_FUNCTIONS: frozenset[str] = frozenset(
+    {
+        "any_value",
+        "array_agg",
+        "concat",
+        "json_agg",
+        "json_agg_strict",
+        "json_build_array",
+        "jsonb_agg",
+        "jsonb_agg_strict",
+        "jsonb_build_array",
+        "quote_literal",
+        "quote_nullable",
+        "record_out",
+        "record_send",
+        "row_to_json",
+        "to_json",
+        "to_jsonb",
+    }
+)
+_ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+
 SYSTEM_SCHEMAS: frozenset[str] = frozenset({"pg_catalog", "information_schema"})
 
 
@@ -175,7 +223,7 @@ def parse_and_validate(
     """
     try:
         parsed = sqlglot.parse(raw_sql, dialect="postgres")
-    except sqlglot.errors.ParseError as exc:
+    except (sqlglot.errors.ParseError, sqlglot.errors.TokenError) as exc:
         raise QueryRejectedError(OutcomeReason.PARSE_ERROR, str(exc)) from exc
     except RecursionError as exc:
         # sqlglot's parser is recursive descent; a deeply-nested SELECT
@@ -189,6 +237,10 @@ def parse_and_validate(
         # short constant message) so it stays within the stack headroom
         # Python restores after the RecursionError.
         msg = "SQL nesting is too deep to parse"
+        raise QueryRejectedError(OutcomeReason.PARSE_ERROR, msg) from exc
+    except Exception as exc:
+        # sqlglot raises plain IndexError / ValueError for some malformed input.
+        msg = "SQL cannot be parsed; use a simpler form"
         raise QueryRejectedError(OutcomeReason.PARSE_ERROR, msg) from exc
 
     # sqlglot emits `exp.Semicolon` nodes for trailing `;` and similar
@@ -233,22 +285,32 @@ def parse_and_validate(
     if ban_select_star:
         _check_no_select_star(ast)
         _check_no_whole_row_refs(ast)
+        _check_no_whole_row_calls(ast)
 
-    # The AST-walk checks above are iterative (sqlglot's `find_all` uses an
-    # explicit stack), so they can't overflow. `Generator.sql()` recurses by
-    # tree depth, though — a parseable-but-pathologically-deep AST can survive
-    # `sqlglot.parse` yet overflow here. Convert that to a PARSE_ERROR reject
-    # so `parse_and_validate` NEVER leaks `RecursionError` to its callers.
-    try:
-        normalized_sql = ast.sql(dialect="postgres", normalize=True)
-    except RecursionError as exc:
-        msg = "SQL nesting is too deep to serialize"
-        raise QueryRejectedError(OutcomeReason.PARSE_ERROR, msg) from exc
+    normalized_sql = _to_sql(ast, normalize=True)
     return ParsedQuery(
         ast=ast,
         normalized_sql=normalized_sql,
         referenced_tables=referenced_tables,
     )
+
+
+def _to_sql(
+    ast: exp.Query, *, limit: int | None = None, normalize: bool = False
+) -> str:
+    """Write `ast` as SQL; any failure is a PARSE_ERROR reject, not an unaudited
+    500. Writing recurses, so a tree that parsed can still overflow here, and
+    sqlglot raises plain `TypeError` and the like for some odd arguments."""
+    try:
+        if limit is not None:
+            ast = inject_limit(ast, limit)
+        return ast.sql(dialect="postgres", normalize=normalize)
+    except RecursionError as exc:
+        msg = "SQL nesting is too deep to serialize"
+        raise QueryRejectedError(OutcomeReason.PARSE_ERROR, msg) from exc
+    except Exception as exc:
+        msg = "SQL cannot be rewritten; use a simpler form"
+        raise QueryRejectedError(OutcomeReason.PARSE_ERROR, msg) from exc
 
 
 def inject_limit(ast: exp.Query, n: int) -> exp.Query:
@@ -258,6 +320,28 @@ def inject_limit(ast: exp.Query, n: int) -> exp.Query:
     rather than appending. Idempotent; safe to re-emit via `.sql()`.
     """
     return ast.limit(n)
+
+
+def render_checked(
+    ast: exp.Query, limit: int, *, allowed_tables: set[str], ban_select_star: bool
+) -> str:
+    """The SQL to execute for a validated `ast`, with its LIMIT injected.
+
+    sqlglot writes some string arguments back without their quotes
+    (`DATE_BIN(a, b, 'x); RESET ROLE; ...')`), so a harmless string becomes SQL.
+    The written text therefore goes through every check again, and exactly that
+    text runs: writing it once more could change it again. Our own LIMIT is left
+    out of the check (older sqlglot cannot read one after `ROLLUP (...)`) and
+    goes on its own line, where a trailing comment cannot swallow it."""
+    sql = _to_sql(ast, limit=limit)
+    body, sep, _ = sql.rpartition(f" LIMIT {limit}")
+    if not sep or body + sep != sql:
+        msg = "SQL cannot be rewritten safely; use a simpler form"
+        raise QueryRejectedError(OutcomeReason.PARSE_ERROR, msg)
+    parse_and_validate(
+        body, allowed_tables=allowed_tables, ban_select_star=ban_select_star
+    )
+    return f"{body}\nLIMIT {limit}"
 
 
 def extract_limit(ast: exp.Query) -> int | None:
@@ -456,6 +540,32 @@ def _check_no_whole_row_refs(ast: exp.Query) -> None:
                     raise QueryRejectedError(OutcomeReason.SELECT_STAR, msg)
 
 
+def _check_no_whole_row_calls(ast: exp.Query) -> None:
+    """Reject `t.to_jsonb`: with no such column it is `to_jsonb(t)`."""
+    for alias, name in _names_on_real_tables(ast):
+        if name in WHOLE_ROW_FUNCTIONS:
+            msg = (
+                f"'{alias}.{name}' calls {name}() on the whole row; enumerate "
+                "columns explicitly"
+            )
+            raise QueryRejectedError(OutcomeReason.SELECT_STAR, msg)
+
+
+def _names_on_real_tables(ast: exp.Query) -> list[tuple[str, str]]:
+    """Every `alias.name` as `(alias, name)`, where the alias is a table and not
+    a subquery or CTE: those may name an output column after a function."""
+    tables = {
+        table.alias_or_name.lower()
+        for table in ast.find_all(exp.Table)
+        if not _resolves_to_cte(table)
+    }
+    return [
+        (col.table, col.name.lower())
+        for col in ast.find_all(exp.Column)
+        if col.table.lower() in tables
+    ]
+
+
 def _check_no_denied_functions(ast: exp.Query) -> None:
     """Walk every function-call node and reject anything on the deny list.
 
@@ -471,7 +581,21 @@ def _check_no_denied_functions(ast: exp.Query) -> None:
     identifier regardless of how the user wrote it (camelCase, mixed
     case, dialect-quirky variants). For Anonymous nodes `.sql_name()`
     falls back to the `name` attribute.
+
+    PostgreSQL also reads `(value).name` as the call `name(value)`. sqlglot
+    has a `Dot` for it, not a `Func`, so those names are checked as well. A
+    type name with its schema (`x::public.has_flag`) is a `Dot` too, not a call.
+    `alias.name` can be a call as well, but usually is a column (`t.version`), so
+    only `pg_*` is refused there.
     """
+    for _, name in _names_on_real_tables(ast):
+        if name.startswith("pg_"):
+            _check_function_name(name)
+    for dot in ast.find_all(exp.Dot):
+        if isinstance(dot.expression, exp.Identifier) and not isinstance(
+            dot.parent, exp.DataType
+        ):
+            _check_function_name(dot.expression.name.lower())
     for func in ast.find_all(exp.Func):
         # Set-returning / table functions used in the PROJECTION (not FROM)
         # escape the empty-name `exp.Table` guard in `_check_tables` (which
@@ -502,24 +626,26 @@ def _check_no_denied_functions(ast: exp.Query) -> None:
         name = (
             (func.name if isinstance(func, exp.Anonymous) else func.sql_name()) or ""
         ).lower()
-        if not name:
-            continue
-        if name in DENIED_SRF_FUNCTIONS:
-            # Anonymous-mapped set-returning functions (json/regexp expanders);
-            # the typed SRFs are caught by the isinstance check above. Same
-            # closed-construct audit reason so the two paths read alike.
-            msg = (
-                f"Set-returning function '{name}' is not supported on the MCP "
-                "surface; query a whitelisted table instead."
-            )
-            raise QueryRejectedError(OutcomeReason.DISALLOWED_CONSTRUCT, msg)
-        if name in DENIED_FUNCTIONS_EXACT:
-            msg = f"Function '{name}' is on the deny list"
+        _check_function_name(name)
+
+
+def _check_function_name(name: str) -> None:
+    if name in DENIED_SRF_FUNCTIONS:
+        # Set-returning functions without a typed node (json/regexp expanders);
+        # the typed ones are caught by the isinstance check in the caller. Same
+        # closed-construct audit reason so the two paths read alike.
+        msg = (
+            f"Set-returning function '{name}' is not supported on the MCP "
+            "surface; query a whitelisted table instead."
+        )
+        raise QueryRejectedError(OutcomeReason.DISALLOWED_CONSTRUCT, msg)
+    if name in DENIED_FUNCTIONS_EXACT:
+        msg = f"Function '{name}' is on the deny list"
+        raise QueryRejectedError(OutcomeReason.DISALLOWED_FUNCTION, msg)
+    for prefix in DENIED_FUNCTIONS_PREFIX:
+        if name.startswith(prefix):
+            msg = f"Function '{name}' (prefix '{prefix}*') is on the deny list"
             raise QueryRejectedError(OutcomeReason.DISALLOWED_FUNCTION, msg)
-        for prefix in DENIED_FUNCTIONS_PREFIX:
-            if name.startswith(prefix):
-                msg = f"Function '{name}' (prefix '{prefix}*') is on the deny list"
-                raise QueryRejectedError(OutcomeReason.DISALLOWED_FUNCTION, msg)
 
 
 def _check_no_bare_keyword_columns(ast: exp.Query) -> None:
@@ -573,7 +699,15 @@ def _check_no_recursive_cte(ast: exp.Query) -> None:
             raise QueryRejectedError(OutcomeReason.DISALLOWED_CONSTRUCT, msg)
 
 
-def _resolves_to_cte(table: exp.Expression, name: str) -> bool:
+def _pg_name(identifier: exp.Expression | None) -> str:
+    """The name PostgreSQL sees: lower case unless quoted. A-Z only: `str.lower`
+    also turns the Kelvin sign into `k`."""
+    name = identifier.name if identifier is not None else ""
+    quoted = identifier is not None and identifier.args.get("quoted")
+    return name if quoted else name.translate(_ASCII_LOWER)
+
+
+def _resolves_to_cte(table: exp.Table) -> bool:
     """True if `table`'s name resolves to a CTE that is IN SCOPE for it.
 
     CTE names are lexically scoped, so a flat "is this name a CTE anywhere
@@ -597,12 +731,24 @@ def _resolves_to_cte(table: exp.Expression, name: str) -> bool:
     arg key for the `WITH` has changed between releases). Walking to the root
     query also covers a table inside a later CTE body referencing an earlier
     sibling CTE, since the owning query's `.ctes` lists both.
+
+    `public.t` is never a CTE, `"T"` is not `t`, and a CTE sees only the ones
+    before it: `WITH t AS (SELECT x FROM t)` reads the real table.
     """
+    if table.args.get("db") is not None:
+        return False
+    name = _pg_name(table.this)
+    inside: exp.Expression | None = None
     node = table.parent
     while node is not None:
         for cte in getattr(node, "ctes", ()):
-            if cte.alias and cte.alias.lower() == name:
+            if cte is inside:
+                break
+            alias = cte.args.get("alias")
+            if alias is not None and _pg_name(alias.this) == name:
                 return True
+        if isinstance(node, exp.CTE):
+            inside = node
         node = node.parent
     return False
 
@@ -650,7 +796,7 @@ def _check_tables(
         if not schema and name.startswith("pg_"):
             msg = f"Table '{name}' is in the pg_* namespace"
             raise QueryRejectedError(OutcomeReason.SYSTEM_SCHEMA, msg)
-        if _resolves_to_cte(table, name):
+        if _resolves_to_cte(table):
             continue
         if name not in allowed_lower:
             msg = f"Table '{name}' is not on the MCP whitelist"

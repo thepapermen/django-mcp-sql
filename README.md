@@ -35,7 +35,9 @@ independent layers enforce it, so a bypass has to beat all four:
   the specific tables — or, better, [curated row- and column-limited
   views](docs/architecture.md#curated-view-pattern) — you pick. You can hand the
   agent a view that drops the sensitive columns and filters the rows, and the
-  underlying table stays invisible: a login-less Postgres role simply holds no
+  underlying table stays invisible (or just
+  [limit a table's columns](docs/architecture.md#column-rights) in settings): a
+  login-less Postgres role simply holds no
   `SELECT` on anything off the list, so "invisible" is enforced by the database,
   not by trust. (Run several profiles to give different agents different slices.)
 - **It only runs `SELECT`.** Every statement is parsed and checked first;
@@ -105,7 +107,7 @@ Three MCP tools mounted at `/mcp/sql/`:
 | Tool | Purpose |
 |---|---|
 | `list_tables()` | Returns the whitelisted db_tables for the surface (sorted). |
-| `describe_table(name)` | Returns column types / null / pk for a whitelisted table. |
+| `describe_table(name)` | Returns type / null / pk of each readable column of a whitelisted table. |
 | `run_query(sql, limit=None)` | Validates + executes a single SELECT. Returns `{columns, rows, row_count, truncated, duration_ms, hint, rejection_reason, error, data_handling}`. The `rows`/`error` fields come back inside a prompt-injection fence — see [Security model](#security-model--prompt-injection--untrusted-data). |
 
 Every call writes one append-only `MCPQueryLog` audit row. Every auth
@@ -293,6 +295,9 @@ MCP_SQL = {
             "GROUP_NAME": "mcp_sql_users",
             "ALLOWED_MODELS": [
                 "auth.Permission",  # your real whitelist goes here
+                # Expose only some columns of a table (enforced by PostgreSQL
+                # column grants; see docs/architecture.md "Column rights"):
+                # ("your_app.Account", {"fields": ["id", "name"]}),
             ],
             # "SESSION_CONTEXT": "your_app.scoping.context",  # optional per-row hook
         },
@@ -461,7 +466,7 @@ psql -h <pg_host> -U <pg_superuser> -d <database> -c "\du mcp_readonly_role"
 ```
 
 After the role exists, apply the package's migrations and reconcile the
-table-level SELECT grants:
+SELECT grants (on tables, or on columns for restricted entries):
 
 ```sh
 python manage.py migrate

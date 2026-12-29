@@ -189,7 +189,7 @@ class TestCapRows:
 
 @pytest.mark.django_db
 class TestExecutorMisconfiguredError:
-    """Misconfig writes an audit row (decision=rejected, reason=execution_error)
+    """Misconfig writes an audit row (decision=rejected, reason=misconfigured)
     THEN raises. The "every code path writes one row" invariant holds for
     operator errors too — the daily-volume alert and triage need one place to
     look. The Python exception is still raised for ops to handle."""
@@ -320,17 +320,17 @@ class TestExecutorParserRejectAudit:
         self, settings, monkeypatch
     ):
         # A parseable-but-pathologically-deep AST can clear the parser yet
-        # overflow during the executor's LIMIT-injection serialization
-        # (`inject_limit(...).sql()`, outside the parser's own RecursionError
-        # guard). It must still be audited as PARSE_ERROR, not escape as an
-        # unaudited 500. Triggering real recursion here is impractical (parse
-        # overflows first), so we mock `inject_limit` to raise directly.
+        # overflow while it is written back with its LIMIT
+        # (`parser.render_checked`). It must still be audited as PARSE_ERROR,
+        # not escape as an unaudited 500. Triggering real recursion here is
+        # impractical (parse overflows first), so we mock `inject_limit` to
+        # raise directly.
         user = UserFactory()
 
         def boom(*args, **kwargs):
             raise RecursionError
 
-        monkeypatch.setattr("mcp_sql.executor.inject_limit", boom)
+        monkeypatch.setattr("mcp_sql.parser.inject_limit", boom)
 
         with patch("mcp_sql.executor.connections") as mock_conns:
             mock_conns.databases = {"default": {}, "mcp_readonly": {}}

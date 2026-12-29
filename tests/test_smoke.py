@@ -65,7 +65,9 @@ class TestWriteGuards:
         self._check("_verify_no_write_grant")
         self._check("_verify_write_rejected")
 
-    @pytest.mark.parametrize("right", ["INSERT", "UPDATE", "DELETE", "TRUNCATE"])
+    @pytest.mark.parametrize(
+        "right", ["INSERT", "UPDATE", "DELETE", "TRUNCATE", "UPDATE (id)"]
+    )
     def test_a_write_right_is_an_alarm(self, right):
         with connection.cursor() as cur:
             cur.execute(f"GRANT {right} ON {self.TABLE} TO mcp_readonly_role")

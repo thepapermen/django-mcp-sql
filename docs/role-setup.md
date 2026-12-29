@@ -234,15 +234,31 @@ in `mcp_sql.signals` only DETECTS drift and logs a WARNING.
 Sample output:
 
 ```
-Grants already in sync; no action.
+Grants in sync; no action.
 ```
 
 Or, after adding `auth.Permission` to the whitelist:
 
 ```
 GRANT SELECT ON "auth_permission" TO mcp_readonly_role;
-Applied: +1 grant(s), -0 revoke(s).
+Applied: +1 grant(s), -0 revoke(s) across 1 profile(s).
 ```
+
+Or, after restricting a table that was exposed as a whole
+(`("app.Other", {"fields": ["id", "name"]})`, see
+[Column rights](architecture.md#column-rights)):
+
+```
+REVOKE SELECT ON "app_other" FROM mcp_readonly_role;
+GRANT SELECT ("id", "name") ON "app_other" TO mcp_readonly_role;
+Applied: +1 grant(s), -1 revoke(s) across 1 profile(s).
+```
+
+Until this step has run, every query of that profile is refused as
+`misconfigured`: the role could still read the hidden column. When closing a
+column, run it before the workers restart; when opening one, after. See "Deploy
+order" in [Column rights](architecture.md#column-rights), which also explains why
+`exclude` is not recommended: it is unsafe for tables holding sensitive data.
 
 ### Drift detection on every `migrate` (advisory)
 
@@ -283,7 +299,7 @@ answer if you ever suspect a routing bug.
 
 ```sh
 python manage.py mcp_sql_grants --apply
-# Expected: "Grants already in sync; no action."
+# Expected: "Grants in sync; no action."
 ```
 
 If the second run emits another GRANT / REVOKE, something is mutating the
@@ -321,7 +337,21 @@ Expected (with `auth.Permission` whitelisted):
  auth_permission | SELECT
 ```
 
-A divergence between this query and the profile's `ALLOWED_MODELS` means
+An entry with a column rule must NOT appear there: its rights are per column.
+List those from `pg_attribute` (`information_schema.role_column_grants` also
+shows every column of a whole-table grant, so it cannot tell the two apart):
+
+```sql
+SELECT c.relname, a.attname
+FROM pg_attribute a
+JOIN pg_class c ON c.oid = a.attrelid
+CROSS JOIN LATERAL aclexplode(a.attacl) AS acl
+WHERE acl.grantee = 'mcp_readonly_role'::regrole
+  AND acl.privilege_type = 'SELECT'
+ORDER BY 1, 2;
+```
+
+A divergence between these queries and the profile's `ALLOWED_MODELS` means
 `grants_check` would report drift; the apply step has not run (or has not
 caught up) since the whitelist changed.
 

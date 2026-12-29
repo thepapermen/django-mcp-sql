@@ -56,6 +56,7 @@ class TestRefuseSelfReferentialWhitelist:
             call_command("mcp_sql_grants", stdout=StringIO())
         assert "Refusing to grant on mcp_sql models" in str(exc.value)
 
+    @pytest.mark.django_db
     def test_apply_mode_refuses_mcp_sql_entry(self, settings):
         settings.MCP_SQL = {
             **settings.MCP_SQL,
@@ -81,6 +82,7 @@ def patched_grants():
         patch("mcp_sql.grants.has_role_membership") as has_membership,
         patch("mcp_sql.grants.declared_tables") as declared_tables,
         patch("mcp_sql.grants.granted_tables") as granted_tables,
+        patch("mcp_sql.grants.granted_columns", return_value={}),
     ):
         role_exists.return_value = True
         has_membership.return_value = True
