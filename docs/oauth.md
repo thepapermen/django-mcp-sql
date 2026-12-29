@@ -9,7 +9,8 @@ responding to an incident.
 ## Architecture in five lines
 
 - Single OAuth Application `mcp-sql`; single scope `mcp:sql`; PKCE
-  required; `authorization_code` grant only.
+  required; `authorization_code` grant only (plus `refresh_token` if
+  [turned on](#refresh-tokens-opt-in)).
 - Token lifetime: 6 h access, 60 s authorization code, no refresh tokens
   unless [turned on](#refresh-tokens-opt-in).
 - Custom DRF auth class `MCPOAuth2Authentication` mounted **only** on
@@ -592,8 +593,8 @@ OAUTH2_PROVIDER = {
   either (one issued before you lowered the cap keeps its lifetime); after it the
   user consents again.
 - **Lowering the cap or turning refresh tokens off is not a revocation**:
-  raising it or turning them on again within the cap makes unexpired chains
-  usable again. To end them, delete the tokens.
+  raising it or turning them on again can make existing chains usable again.
+  To end them, delete the tokens.
 - Password-grant clients of your own in the same project get no refresh
   tokens, on or off.
 - **Every refresh replaces the refresh token, and a second use of an old one

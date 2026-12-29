@@ -103,13 +103,8 @@ def _delete_mcp_tokens(user: "AbstractBaseUser") -> int:
         MCPRefreshTokenFamily.objects.filter(
             token_family__in=list(chains.values_list("token_family", flat=True))
         ).delete()
-        # DOT locks in two orders: a live refresh token before its access
-        # token (`RefreshToken.revoke`), but the access token before a
-        # spent refresh token (`cleartokens`). Follow both, or Postgres
-        # may abort this transaction as a deadlock and the tokens stay.
-        # `of`: not the Application row the query joins.
-        live = refresh.filter(revoked__isnull=True)
-        list(live.select_for_update(of=("self",)).values_list("pk", flat=True))
+        # Access tokens before refresh tokens, or this can deadlock with
+        # `cleartokens`, which deletes a spent refresh token in that order.
         access_deleted, _ = AccessToken.objects.filter(mcp_apps, user=user).delete()
         refresh_deleted, _ = refresh.delete()
         return int(refresh_deleted + access_deleted)

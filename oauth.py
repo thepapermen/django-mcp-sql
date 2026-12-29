@@ -362,9 +362,10 @@ class MCPOAuth2Validator(OAuth2Validator):
                 consented_at = _lock_token_source(request, using)
                 if "refresh_token" in token:
                     left = consented_at - _oldest_live_consent()
-                    token["expires_in"] = min(
-                        token["expires_in"], int(left.total_seconds())
-                    )
+                    seconds_left = int(left.total_seconds())
+                    if seconds_left < 1:  # the cap passed waiting for the lock
+                        raise _TokenSourceGoneError(request=request)
+                    token["expires_in"] = min(token["expires_in"], seconds_left)
                 result = super().save_bearer_token(token, request, *args, **kwargs)
                 if exchanging and "refresh_token" in token:
                     _record_consent(token["refresh_token"], consented_at, using)

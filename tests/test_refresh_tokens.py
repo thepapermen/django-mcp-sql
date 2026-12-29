@@ -26,6 +26,7 @@ from mcp_sql.tests.oauth_flow import exchange
 from mcp_sql.tests.oauth_flow import refresh
 from mcp_sql.tests.oauth_flow import sign_in
 from oauth2_provider.models import AccessToken
+from oauth2_provider.models import Application
 from oauth2_provider.models import Grant
 from oauth2_provider.models import RefreshToken
 from oauth2_provider.models import clear_expired
@@ -148,6 +149,36 @@ class TestOn:
         assert 50 <= second["expires_in"] <= 60
         row = AccessToken.objects.get(user=mcp_user)
         assert row.expires <= timezone.now() + timedelta(seconds=60)
+
+    def test_a_refresh_at_the_very_end_of_the_cap_is_refused(self, client, mcp_user):
+        token = sign_in(client, mcp_user)["refresh_token"]
+        family = _family(token)
+        family.consented_at = timezone.now() - timedelta(seconds=CAP - 0.9)
+        family.save()
+        assert _refused(refresh(client, token))
+
+    def test_a_password_grant_gets_none(self, client, mcp_user):
+        """No consent behind it, so nothing to count the cap from."""
+        Application.objects.create(
+            name="mcp-sql-password",
+            client_id="mcp-sql-password",
+            client_type=Application.CLIENT_PUBLIC,
+            authorization_grant_type=Application.GRANT_PASSWORD,
+        )
+        mcp_user.set_password("pw")
+        mcp_user.save()
+        response = client.post(
+            reverse("token"),
+            {
+                "grant_type": "password",
+                "username": mcp_user.get_username(),
+                "password": "pw",
+                "client_id": "mcp-sql-password",
+            },
+        )
+        assert response.status_code == HTTPStatus.OK, response.content
+        assert "refresh_token" not in response.json()
+        assert not RefreshToken.objects.exists()
 
     def test_one_without_a_consent_record_is_refused(
         self, client, mcp_user, mcp_app, mcp_access_token

@@ -48,8 +48,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   `OAUTH2_PROVIDER["REQUEST_APPROVAL_PROMPT"] = "auto"`; an Application row set
   to `skip_authorization=True` gets a 403.
 - `/mcp/sql/` and tool surfaces accept a token only in the `Authorization`
-  header. They also took it from the URL (`?access_token=…`), where it ends up
-  in access logs.
+  header. They also took it from a form body or the URL (`?access_token=…`),
+  where it ends up in access logs.
 - Logout also deletes the user's refresh tokens and pending authorization
   codes, and a code exchange or refresh in progress at that moment no longer
   leaves a working token behind.
