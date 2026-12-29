@@ -340,6 +340,26 @@ class TestSignalDatabaseErrorResilience:
             )
         assert "Failed to revoke MCP tokens on logout" in caplog.text
 
+    def test_revocation_runs_again_after_a_deadlock(self, monkeypatch, caplog):
+        import mcp_sql.signals as signals_mod
+        from django.db import OperationalError
+
+        calls = []
+
+        def delete(user):
+            calls.append(user)
+            if len(calls) < signals_mod._REVOKE_ATTEMPTS:
+                raise OperationalError
+            return 0
+
+        monkeypatch.setattr(signals_mod, "_delete_mcp_tokens", delete)
+        with caplog.at_level(logging.ERROR):
+            signals_mod._revoke_and_audit_on_logout(
+                user=UserFactory(), client_ip=None, logged_out_at=timezone.now()
+            )
+        assert len(calls) == signals_mod._REVOKE_ATTEMPTS
+        assert not caplog.records
+
     def test_audit_write_db_error_is_swallowed(self, monkeypatch, caplog):
         import mcp_sql.signals as signals_mod
         from django.db import DatabaseError

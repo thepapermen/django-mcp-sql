@@ -555,7 +555,7 @@ tripwires; `CALL_LIMIT` bounds a surface's volume.
 
 ## Revoking access
 
-Three paths by urgency:
+By urgency:
 
 | Urgency | Action | Effect |
 |---|---|---|
@@ -589,7 +589,8 @@ OAUTH2_PROVIDER = {
 
 - **The cap runs from the consent** (strictly, from the code exchange that
   follows it), whatever the number of refreshes. No access token outlives it
-  either; after it the user consents again.
+  either (one issued before you lowered the cap keeps its lifetime); after it the
+  user consents again.
 - **Lowering the cap or turning refresh tokens off is not a revocation**:
   raising it or turning them on again within the cap makes unexpired chains
   usable again. To end them, delete the tokens.
@@ -702,8 +703,8 @@ writes tokens to the log, so keep it at `INFO` or above.
   explicitly removes the now-lost MFA device through allauth.
 - **Important**: setting up MFA on a new device does **not** revoke the
   old tokens — `is_mfa_enabled(user)` returns True as long as ANY
-  registered Authenticator exists. The old tokens keep working until the
-  6 h cap expires them, even if the original device is gone. Force-delete
+  registered Authenticator exists. The old tokens keep working until they
+  expire (as above), even if the original device is gone. Force-delete
   is therefore the only mechanism that invalidates outstanding tokens
   immediately for a suspected-compromised user. Re-MFA alone is not enough.
 

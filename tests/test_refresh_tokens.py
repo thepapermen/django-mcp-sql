@@ -237,6 +237,13 @@ class _Worker(threading.Thread):
         return self.result
 
 
+_CODE_CHECKS = (
+    "get_code_challenge",
+    "get_code_challenge_method",
+    "confirm_redirect_uri",
+)
+
+
 @pytest.fixture
 def pausable(monkeypatch):
     def install(owner, name, applies=lambda self: True):
@@ -255,7 +262,8 @@ def pausable(monkeypatch):
 
         monkeypatch.setattr(owner, name, method)
 
-    install(MCPOAuth2Validator, "confirm_redirect_uri")  # the code was found
+    for name in _CODE_CHECKS:  # the code was found
+        install(MCPOAuth2Validator, name)
     # Validated, transaction not yet open.
     install(MCPOAuth2Validator, "save_bearer_token")
     # Inside the transaction, source locked.
@@ -317,13 +325,12 @@ class TestRaces:
         assert not AccessToken.objects.exists()
         assert not RefreshToken.objects.exists()
 
+    @pytest.mark.parametrize("check", _CODE_CHECKS)
     def test_logout_between_the_code_checks_refuses_the_exchange(
-        self, client, mcp_user
+        self, client, mcp_user, check
     ):
         code, verifier = consent(client, mcp_user)
-        worker = _Worker(
-            lambda: exchange(Client(), code, verifier), "confirm_redirect_uri"
-        )
+        worker = _Worker(lambda: exchange(Client(), code, verifier), check)
         worker.start_and_pause()
         _logout(mcp_user)
         assert _refused(worker.finish())

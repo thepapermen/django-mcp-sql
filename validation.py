@@ -598,10 +598,10 @@ def _validate_refresh_tokens(cap: Any) -> None:
     expire = oauth2_settings.REFRESH_TOKEN_EXPIRE_SECONDS or 0
     if isinstance(expire, timedelta):  # DOT takes either
         expire = expire.total_seconds()
-    if 0 < expire < cap:
+    if not isinstance(expire, int | float) or (expire != 0 and expire < cap):
         msg = (
             "OAUTH2_PROVIDER['REFRESH_TOKEN_EXPIRE_SECONDS'] must be 0 or at least "
-            f"MCP_SQL.REFRESH_TOKEN_MAX_AGE_SECONDS ({cap}); got {expire}. A lower "
+            f"MCP_SQL.REFRESH_TOKEN_MAX_AGE_SECONDS ({cap}); got {expire!r}. A lower "
             "value lets cleartokens delete what detects a reused refresh token."
         )
         raise ImproperlyConfigured(msg)

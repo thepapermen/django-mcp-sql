@@ -7,6 +7,8 @@ scope its user is entitled to. Refresh tokens are off unless
 (consent, token lifetime, audience-binding policy, prefix semantics)."""
 
 import hashlib
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from datetime import timedelta
 from typing import Any
@@ -41,6 +43,14 @@ class _TokenSourceGoneError(InvalidGrantError):
             "Cache-Control": "no-store",
             "Pragma": "no-cache",
         }
+
+
+@contextmanager
+def _code_may_be_gone(request: Any) -> Iterator[None]:
+    try:
+        yield
+    except get_grant_model().DoesNotExist:
+        raise _TokenSourceGoneError(request=request) from None
 
 
 class _RefreshTokenReusedError(Exception):
@@ -280,15 +290,24 @@ class MCPOAuth2Validator(OAuth2Validator):
             client_id, code, request, *args, **kwargs
         )
 
-    def confirm_redirect_uri(self, client_id, code, redirect_uri, client, *args, **kw):
-        """Refuse a code a logout deleted since `validate_code` (DOT assumes it
-        is still there: a 500)."""
-        try:
+    # DOT reads the code again in each of these, assuming it is still there
+    # after `validate_code`: a logout in between would be a 500.
+
+    def get_code_challenge(self, code, request):
+        with _code_may_be_gone(request):
+            return super().get_code_challenge(code, request)
+
+    def get_code_challenge_method(self, code, request):
+        with _code_may_be_gone(request):
+            return super().get_code_challenge_method(code, request)
+
+    def confirm_redirect_uri(
+        self, client_id, code, redirect_uri, client, request, *args, **kwargs
+    ):
+        with _code_may_be_gone(request):
             return super().confirm_redirect_uri(
-                client_id, code, redirect_uri, client, *args, **kw
+                client_id, code, redirect_uri, client, request, *args, **kwargs
             )
-        except get_grant_model().DoesNotExist:
-            raise _TokenSourceGoneError from None
 
     def validate_refresh_token(self, refresh_token, client, request, *args, **kwargs):
         """Accept a refresh only when refresh tokens are on, and only within

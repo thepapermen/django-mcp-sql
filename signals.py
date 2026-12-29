@@ -16,6 +16,7 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group
 from django.contrib.auth.signals import user_logged_out
 from django.db import DatabaseError
+from django.db import OperationalError
 from django.db import router
 from django.db import transaction
 from django.db.models import Q
@@ -67,14 +68,13 @@ def revoke_mcp_tokens_on_logout(
     )
 
 
-def _revoke_and_audit_on_logout(*, user, client_ip, logged_out_at):
-    """Best-effort post-commit MCP token revocation + a forensic audit row.
+# A deadlock with DOT's `cleartokens` stays possible: both lock several rows,
+# in no fixed order. A failed attempt has rolled back, so it can run again.
+_REVOKE_ATTEMPTS = 3
 
-    Runs after the logout transaction commits. Both the delete and the
-    audit write are wrapped so a DB blip is logged (Sentry via
-    `logger.exception`) rather than surfacing as a 500 on an already-
-    completed logout.
-    """
+
+def _delete_mcp_tokens(user: "AbstractBaseUser") -> int:
+    """Delete the user's MCP codes, refresh chains and tokens; how many tokens."""
     # Lazy import keeps `apps.ready()` import-graph small.
     from oauth2_provider.models import get_access_token_model
     from oauth2_provider.models import get_grant_model
@@ -90,30 +90,47 @@ def _revoke_and_audit_on_logout(*, user, client_ip, logged_out_at):
     mcp_apps = Q(application__name=mcp_sql_settings.APPLICATION_NAME) | Q(
         application__name__startswith=mcp_sql_settings.APPLICATION_NAME_PREFIX
     )
+    using = router.db_for_write(AccessToken)
+    with transaction.atomic(using=using):
+        # In this order: first what new tokens are minted from (pending
+        # codes, the refresh chains' consent records), then the tokens. A
+        # token request in flight holds a lock on its source
+        # (`oauth._lock_token_source`), so the first deletes wait for it
+        # and the last ones see what it minted; a later one is refused.
+        get_grant_model().objects.using(using).filter(mcp_apps, user=user).delete()
+        refresh = RefreshToken.objects.using(using).filter(mcp_apps, user=user)
+        chains = refresh.filter(token_family__isnull=False)
+        MCPRefreshTokenFamily.objects.filter(
+            token_family__in=list(chains.values_list("token_family", flat=True))
+        ).delete()
+        # DOT locks in two orders: a live refresh token before its access
+        # token (`RefreshToken.revoke`), but the access token before a
+        # spent refresh token (`cleartokens`). Follow both, or Postgres
+        # may abort this transaction as a deadlock and the tokens stay.
+        # `of`: not the Application row the query joins.
+        live = refresh.filter(revoked__isnull=True)
+        list(live.select_for_update(of=("self",)).values_list("pk", flat=True))
+        access_deleted, _ = AccessToken.objects.filter(mcp_apps, user=user).delete()
+        refresh_deleted, _ = refresh.delete()
+        return int(refresh_deleted + access_deleted)
+
+
+def _revoke_and_audit_on_logout(*, user, client_ip, logged_out_at):
+    """Best-effort post-commit MCP token revocation + a forensic audit row.
+
+    Runs after the logout transaction commits. Both the delete and the
+    audit write are wrapped so a DB blip is logged (Sentry via
+    `logger.exception`) rather than surfacing as a 500 on an already-
+    completed logout.
+    """
     try:
-        using = router.db_for_write(AccessToken)
-        with transaction.atomic(using=using):
-            # In this order: first what new tokens are minted from (pending
-            # codes, the refresh chains' consent records), then the tokens. A
-            # token request in flight holds a lock on its source
-            # (`oauth._lock_token_source`), so the first deletes wait for it
-            # and the last ones see what it minted; a later one is refused.
-            get_grant_model().objects.using(using).filter(mcp_apps, user=user).delete()
-            refresh = RefreshToken.objects.using(using).filter(mcp_apps, user=user)
-            chains = refresh.filter(token_family__isnull=False)
-            MCPRefreshTokenFamily.objects.filter(
-                token_family__in=list(chains.values_list("token_family", flat=True))
-            ).delete()
-            # DOT locks in two orders: a live refresh token before its access
-            # token (`RefreshToken.revoke`), but the access token before a
-            # spent refresh token (`cleartokens`). Follow both, or Postgres
-            # may abort this transaction as a deadlock and the tokens stay.
-            # `of`: not the Application row the query joins.
-            live = refresh.filter(revoked__isnull=True)
-            list(live.select_for_update(of=("self",)).values_list("pk", flat=True))
-            access_deleted, _ = AccessToken.objects.filter(mcp_apps, user=user).delete()
-            refresh_deleted, _ = refresh.delete()
-            deleted = refresh_deleted + access_deleted
+        for attempt in range(1, _REVOKE_ATTEMPTS + 1):
+            try:
+                deleted = _delete_mcp_tokens(user)
+                break
+            except OperationalError:  # a deadlock Postgres broke by aborting us
+                if attempt == _REVOKE_ATTEMPTS:
+                    raise
     except DatabaseError:
         logger.exception("Failed to revoke MCP tokens on logout for user %s", user.pk)
         return

@@ -298,7 +298,7 @@ class TestRefreshTokens:
 
     def test_on_needs_spent_tokens_kept_until_the_cap(self, settings):
         provider = {**settings.OAUTH2_PROVIDER, "REFRESH_TOKEN_REUSE_PROTECTION": True}
-        for value in (1, 3599, timedelta(seconds=3599)):
+        for value in (1, 3599, timedelta(seconds=3599), "3600", -1):
             settings.OAUTH2_PROVIDER = {
                 **provider,
                 "REFRESH_TOKEN_EXPIRE_SECONDS": value,
