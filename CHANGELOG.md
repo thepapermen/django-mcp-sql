@@ -5,7 +5,25 @@ All notable changes to `django-mcp-sql` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## 0.2.0b1 - 2026-12-29
+
+### Upgrading from 0.1.0b6
+
+1. In `OAUTH2_PROVIDER`, add `"COMPLIANT_BCP_RFC9700_TOKEN_STORAGE": True` and
+   check that `OAUTH2_VALIDATOR_CLASS` is `mcp_sql.oauth.MCPOAuth2Validator` or
+   a subclass of it. The app does not start otherwise. The storage setting
+   affects every OAuth client in the project, and
+   `REFRESH_TOKEN_GRACE_PERIOD_SECONDS` must stay 0 with it.
+2. To keep refresh tokens, set `MCP_SQL["REFRESH_TOKEN_MAX_AGE_SECONDS"]` and
+   `OAUTH2_PROVIDER["REFRESH_TOKEN_REUSE_PROTECTION"] = True`. They are off
+   otherwise.
+3. Upgrade, run `migrate` and restart every process: sign-in fails on one still
+   running django-oauth-toolkit 3.2 against the migrated database.
+4. Delete all stored access and refresh tokens: those issued before the switch
+   stay readable in the database, and the access tokens keep working until they
+   expire. Users sign in again. The commands are in `docs/oauth.md` → "Token
+   storage".
+5. Run `mcp_sql_grants` and `mcp_sql_smoke`: both check more than before.
 
 ### Changed
 
@@ -13,14 +31,7 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   hashes.** `OAUTH2_PROVIDER["COMPLIANT_BCP_RFC9700_TOKEN_STORAGE"]` must be
   `True`, otherwise startup raises `ImproperlyConfigured` naming the setting.
   django-oauth-toolkit's default stores access and refresh tokens in
-  cleartext, usable by anyone who can read its tables. To upgrade:
-  1. Add the setting. It affects every OAuth client in the project, and
-     `REFRESH_TOKEN_GRACE_PERIOD_SECONDS` must stay 0 with it.
-  2. Upgrade, run `migrate` and restart every process: sign-in fails on one
-     still running django-oauth-toolkit 3.2 against the migrated database.
-  3. Delete all stored access and refresh tokens: those issued before the
-     switch stay readable in the database and keep working. Users sign in
-     again. The commands are in `docs/oauth.md` → "Token storage".
+  cleartext, usable by anyone who can read its tables.
 - The minimum `django-oauth-toolkit` is now 3.4.1 (was 3.2): 3.4.0 added that
   setting but did not apply it to every token it stores. From 3.4 on, a token
   whose client sent a `resource` parameter (RFC 8707) is accepted only at that
@@ -120,6 +131,37 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   REVOKE, for example because another role granted it.
 - A query with an unfinished quote, or one sqlglot fails to read or write back, is
   now a `parse_error` with an audit row instead of an unaudited server error.
+
+### Known issues
+
+Still open from 0.1.0b6, whose notes said they would be fixed in this release:
+
+- **"prefix" cloud-client redirects** accept a backslash in the path, which
+  browsers read as `/`, so a redirect can leave the configured path prefix.
+  It stays on the configured https host.
+- **Some `/mcp/sql/` calls leave no audit row:** a call whose client redirect
+  URI is longer than 1024 characters, and a call whose arguments contain a lone
+  UTF-16 surrogate (the agent then gets the encoder's error text). Tool surfaces
+  are not affected.
+- **`/mcp/sql/` needs `REMOTE_ADDR` to be one address.** Under psycopg 3, any
+  other value (e.g. a forwarded list) makes every tool call fail with an error,
+  with no audit row. Make sure your proxy setup sets `REMOTE_ADDR` to the
+  client's address alone. Tool surfaces are not affected.
+
+Also known:
+
+- A consent form submitted while the same user is logging out can still leave a
+  working authorization code.
+- A password change does not revoke access or refresh tokens. See
+  `docs/oauth.md` → "Revoking access".
+- With refresh tokens on: a user removed and added back continues an old sign-in
+  if no client tried to refresh it in between. Two refreshes sent at once with
+  the same token end that sign-in. If `cleartokens` runs on a schedule, a stolen
+  refresh token is only noticed within `REFRESH_TOKEN_EXPIRE_SECONDS`.
+- The read-only transaction covers tables and sequences. A function can still
+  act outside it (for example through `dblink`), send a `NOTIFY` and, before
+  PostgreSQL 16, write large objects.
+- The logout guarantee assumes PostgreSQL's default READ COMMITTED isolation.
 
 ## 0.1.0b6 - 2026-11-09
 
