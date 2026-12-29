@@ -35,6 +35,12 @@ EXPECTED_SESSION_GUCS: dict[str, str] = {
     "default_transaction_read_only": "on",
 }
 
+# `default_transaction_read_only` above only decides how LATER transactions
+# start; this makes the current one read-only. Not in `EXPECTED_SESSION_GUCS`,
+# which must equal the role-level settings in `sql/role_setup.sql`: this one
+# belongs to a transaction, not to a role.
+_READ_ONLY_TRANSACTION = "transaction_read_only"
+
 # `SET LOCAL` does not accept parameter binding, so the GUC name/value above
 # are f-string-interpolated into SQL. Validate at import that every key and
 # value is a safe identifier — a future contributor who slips `"; SELECT 1 --`
@@ -86,7 +92,8 @@ def enter_readonly_session(
     role: str,
     session_context: Mapping[str, str] | None = None,
 ) -> None:
-    """`SET LOCAL ROLE <role>` + each guard, then any per-profile context.
+    """`SET LOCAL ROLE <role>` + each guard, make the transaction read-only,
+    then any per-profile context.
 
     Must be called inside a transaction. `role` is the bound profile's
     Postgres role. `session_context` is the already-resolved output of the
@@ -98,6 +105,10 @@ def enter_readonly_session(
     cursor.execute(f"SET LOCAL ROLE {role}")
     for name, value in EXPECTED_SESSION_GUCS.items():
         cursor.execute(f"SET LOCAL {name} = '{value}'")
+    # The role's rights alone do not stop a `SECURITY DEFINER` function, which
+    # writes with its owner's. PostgreSQL refuses to turn this off again once
+    # a query has started.
+    cursor.execute(f"SET LOCAL {_READ_ONLY_TRANSACTION} = 'on'")
     if session_context:
         validate_session_context(session_context)
         for name, value in session_context.items():
@@ -109,8 +120,9 @@ def session_drift(cursor: SQLCursor, expected_role: str) -> dict[str, tuple[str,
 
     `expected_role` is the profile role the caller entered via
     `enter_readonly_session`. Empty dict means the session matches both that
-    role and `EXPECTED_SESSION_GUCS`. Use this in smoke / executor pre-flight
-    to catch a connection that did not enter the session correctly.
+    role and `EXPECTED_SESSION_GUCS`, and that the transaction is read-only.
+    Use this in smoke / executor pre-flight to catch a connection that did not
+    enter the session correctly.
     """
     drift: dict[str, tuple[str, str]] = {}
     cursor.execute("SELECT current_user")
@@ -119,7 +131,8 @@ def session_drift(cursor: SQLCursor, expected_role: str) -> dict[str, tuple[str,
     actual_role = str(row[0])
     if actual_role != expected_role:
         drift["current_user"] = (expected_role, actual_role)
-    for name, expected in EXPECTED_SESSION_GUCS.items():
+    checked = {**EXPECTED_SESSION_GUCS, _READ_ONLY_TRANSACTION: "on"}
+    for name, expected in checked.items():
         cursor.execute(f"SHOW {name}")
         row = cursor.fetchone()
         assert row is not None  # SHOW always returns exactly one row

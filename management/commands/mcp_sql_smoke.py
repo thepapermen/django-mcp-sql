@@ -15,12 +15,10 @@ from mcp_sql.executor import run_query
 from mcp_sql.session import enter_readonly_session
 from mcp_sql.session import session_drift
 
-# PG SQLSTATEs we expect when the readonly guard or grants reject a write.
+# The read-only transaction rejects a write before PG looks at grants; the
+# grants are what keeps the audit table unreadable.
 PGCODE_READ_ONLY_SQL_TRANSACTION = "25006"
 PGCODE_INSUFFICIENT_PRIVILEGE = "42501"
-EXPECTED_REJECTION_PGCODES = frozenset(
-    {PGCODE_READ_ONLY_SQL_TRANSACTION, PGCODE_INSUFFICIENT_PRIVILEGE}
-)
 AUDIT_TABLE = "mcp_sql_mcpquerylog"
 
 
@@ -108,6 +106,7 @@ class Command(BaseCommand):
         table = options["table"] or self._first_whitelisted_table(profile)
         self._verify_read_path(profile, table)
         self._verify_audit_unreadable(profile)
+        self._verify_no_write_grant(profile, table)
         self._verify_write_rejected(profile, table)
 
     @staticmethod
@@ -205,7 +204,7 @@ class Command(BaseCommand):
             cur.fetchall()
         self.stdout.write(
             self.style.SUCCESS(
-                f"Read path ok: SET LOCAL ROLE + 4 GUCs verified, "
+                f"Read path ok: SET LOCAL ROLE + 4 GUCs + read-only verified, "
                 f"SELECT FROM {table} ok"
             )
         )
@@ -245,6 +244,26 @@ class Command(BaseCommand):
         )
         raise CommandError(msg)
 
+    def _verify_no_write_grant(self, profile: Profile, table: str) -> None:
+        """The other half of the write guard, which `_verify_write_rejected`
+        cannot see: PG raises the read-only error first."""
+        with connections[mcp_sql_settings.DB_ALIAS].cursor() as cur:
+            cur.execute(
+                "SELECT has_table_privilege(%s, %s, "
+                "'INSERT, UPDATE, DELETE, TRUNCATE')",
+                [profile.role, f'"{table}"'],
+            )
+            (writable,) = cur.fetchone()
+        if writable:
+            msg = (
+                f"SECURITY ALARM: {profile.role} has write rights on {table}. "
+                "mcp_sql_grants only ever grants SELECT; revoke the rest."
+            )
+            raise CommandError(msg)
+        self.stdout.write(
+            self.style.SUCCESS(f"No write rights on {table} for {profile.role}")
+        )
+
     def _verify_write_rejected(self, profile: Profile, table: str) -> None:
         try:
             with (
@@ -260,7 +279,7 @@ class Command(BaseCommand):
                 transaction.set_rollback(True, using=mcp_sql_settings.DB_ALIAS)
         except DatabaseError as exc:
             code = pgcode(exc)
-            if code in EXPECTED_REJECTION_PGCODES:
+            if code == PGCODE_READ_ONLY_SQL_TRANSACTION:
                 self.stdout.write(
                     self.style.SUCCESS(
                         f"Write attempt rejected as expected: "
@@ -270,11 +289,10 @@ class Command(BaseCommand):
                 return
             msg = (
                 f"Write was rejected, but by an unexpected pgcode {code!r}: "
-                f"{exc.__class__.__name__}: {exc}. The readonly guard should "
-                "reject with 25006 (read_only_sql_transaction) and grants "
-                "should reject with 42501 (insufficient_privilege). Anything "
-                "else (e.g. 23502 not_null_violation) means the write reached "
-                "row evaluation, which is a security boundary breach."
+                f"{exc.__class__.__name__}: {exc}. Expected 25006 "
+                "(read_only_sql_transaction): anything else, 42501 "
+                "(insufficient_privilege) included, means the transaction was "
+                "not read-only."
             )
             raise CommandError(msg) from exc
         msg = (

@@ -6,7 +6,8 @@ deployment topology the standalone test settings deliberately omit (and whose
 DB-enforced invariants `test_profiles_isolation.py` proves directly). These
 tests cover the infrastructure-free contract instead: profile selection, the
 alias-absent skip, the `--run-query` audit-attribution resolution, and the
-empty-`ALLOWED_MODELS` guard.
+empty-`ALLOWED_MODELS` guard. The two write-guard checks need only the role, so
+they run on the default connection.
 """
 
 import io
@@ -15,6 +16,7 @@ from unittest.mock import MagicMock
 import pytest
 from django.core.management import call_command
 from django.core.management.base import CommandError
+from django.db import connection
 from mcp_sql.executor import ExecutorMisconfiguredError
 from mcp_sql.management.commands import mcp_sql_smoke
 from mcp_sql.management.commands.mcp_sql_smoke import Command
@@ -41,6 +43,44 @@ class TestSmokeHandleSkips:
         out = io.StringIO()
         call_command("mcp_sql_smoke", stdout=out)
         assert "Skipping smoke check" in out.getvalue()
+
+
+@pytest.mark.django_db
+class TestWriteGuards:
+    """Each guard is checked on its own: neither may hide that the other is
+    missing."""
+
+    TABLE = "mcp_sql_testapp_widget"
+
+    @pytest.fixture(autouse=True)
+    def _on_the_default_alias(self, settings):
+        settings.MCP_SQL = {**settings.MCP_SQL, "DB_ALIAS": "default"}
+
+    def _check(self, name):
+        getattr(Command(stdout=io.StringIO()), name)(
+            Command._smoke_profile(None), self.TABLE
+        )
+
+    def test_both_hold(self):
+        self._check("_verify_no_write_grant")
+        self._check("_verify_write_rejected")
+
+    @pytest.mark.parametrize("right", ["INSERT", "UPDATE", "DELETE", "TRUNCATE"])
+    def test_a_write_right_is_an_alarm(self, right):
+        with connection.cursor() as cur:
+            cur.execute(f"GRANT {right} ON {self.TABLE} TO mcp_readonly_role")
+        with pytest.raises(CommandError, match="has write rights"):
+            self._check("_verify_no_write_grant")
+
+    def test_a_read_write_transaction_is_an_alarm(self, monkeypatch):
+        """What the check used to accept: only the missing right stops it."""
+        monkeypatch.setattr(
+            mcp_sql_smoke,
+            "enter_readonly_session",
+            lambda cur, *, role: cur.execute(f"SET LOCAL ROLE {role}"),
+        )
+        with pytest.raises(CommandError, match="not read-only"):
+            self._check("_verify_write_rejected")
 
 
 class TestFirstWhitelistedTable:

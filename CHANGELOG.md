@@ -52,6 +52,13 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 - Logout also deletes the user's refresh tokens and pending authorization
   codes, and a code exchange or refresh in progress at that moment no longer
   leaves a working token behind.
+- **MCP queries now run in a read-only transaction.** The package set only
+  `default_transaction_read_only`, which affects later transactions, so a
+  `SELECT` calling a `SECURITY DEFINER` function that writes could change data
+  and commit it. Such a call now fails with "cannot execute … in a read-only
+  transaction", as does any function that writes to tables or advances a
+  sequence. `mcp_sql_smoke` used to pass without this; it now checks the
+  read-only transaction and the role's rights separately.
 - **`MCPAuthRejectionLog` rows of `/mcp/sql/` were lost under
   `ATOMIC_REQUESTS`.** With `ATOMIC_REQUESTS=True` on the alias holding the
   audit tables, every denial of a known user (removed MFA, revoked profile,

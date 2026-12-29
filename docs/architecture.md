@@ -580,6 +580,13 @@ The load-bearing invariants and footguns, grouped by layer:
   single helper that does this; do not inline a partial copy. The role-level
   defaults are kept in `role_setup.sql` as defense-in-depth in case the role
   is ever switched to `LOGIN`, not as active enforcement today.
+- **The query's transaction is read-only.** The helper also issues
+  `SET LOCAL transaction_read_only = on`; `default_transaction_read_only` only
+  affects transactions started later. It is the second layer behind the role's
+  SELECT-only rights, and the only one that stops a `SECURITY DEFINER` function
+  (which runs with its owner's rights, and which every role may call by
+  default) from writing to tables. It does not cover what a function does
+  outside the transaction, e.g. through `dblink`.
 - **Only `SET LOCAL`, never bare `SET`.** Library-wide invariant: every SQL
   `SET` issued by `mcp_sql` code (runtime read path AND bootstrap script)
   uses `SET LOCAL` inside an explicit transaction. Deployments commonly
