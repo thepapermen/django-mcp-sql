@@ -32,6 +32,36 @@ class Widget(models.Model):
         return f"Widget #{self.pk}: {self.name} ({self.kind})"
 
 
+class WidgetProxy(Widget):
+    """A second model over `Widget`'s table."""
+
+    class Meta:
+        app_label = "mcp_sql_testapp"
+        proxy = True
+
+    def __str__(self) -> str:
+        return f"Proxy of {super().__str__()}"
+
+
+class SealedWidget(Widget):
+    """The column-rights tests' table, with every way a field name and a column
+    can differ: an inherited field (its column is in `Widget`'s table), a
+    `db_column` that needs quoting, a foreign key and a many-to-many."""
+
+    label = models.CharField(max_length=100, default="")
+    secret = models.CharField(max_length=100, default="", db_column="Secret Value")
+    owner = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, on_delete=models.CASCADE
+    )
+    related = models.ManyToManyField(Widget, related_name="+")
+
+    class Meta:
+        app_label = "mcp_sql_testapp"
+
+    def __str__(self) -> str:
+        return f"Sealed {super().__str__()}"
+
+
 class MCPWidgetSecondProfileView(models.Model):
     """Unmanaged handle on `mcp_widget_second_profile` — a curated VIEW projecting
     only id/name and only `kind = 'second_profile'` rows of `Widget`. Used by the

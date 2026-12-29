@@ -271,8 +271,8 @@ def audit_grants_drift_after_migrate(
     Fires once per full `migrate` invocation (gated on the mcp_sql app
     config sender). Lenient mode: a missing role or missing membership
     logs a warning (via `reconcile_grants` itself) and returns an empty
-    diff. Code-level misconfiguration (self-referential whitelist) is
-    caught and logged at ERROR rather than propagating into `migrate`'s
+    diff. Code-level misconfiguration (self-referential whitelist, unusable
+    column rule) is caught and logged at ERROR rather than propagating into `migrate`'s
     exception chain — the manual `mcp_sql_grants --apply` command would
     surface the same error loudly at deploy time.
     """

@@ -7,11 +7,15 @@ UNION, and qualified column references to prove the validator doesn't
 over-reject normal SELECT shapes.
 """
 
+from itertools import count
+
 import pytest
+from mcp_sql import parser
 from mcp_sql.parser import QueryRejectedError
 from mcp_sql.parser import extract_limit
 from mcp_sql.parser import inject_limit
 from mcp_sql.parser import parse_and_validate
+from mcp_sql.parser import render_checked
 from mcp_sql.schemas import OutcomeReason
 from sqlglot import exp
 from sqlglot import parse_one
@@ -369,6 +373,29 @@ class TestCTEs:
             OutcomeReason.DISALLOWED_TABLE,
         )
 
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "WITH secret AS (SELECT 1 AS a) SELECT x FROM public.secret",
+            "WITH secret AS (SELECT x FROM secret) SELECT x FROM secret",
+            "WITH a AS (SELECT x FROM secret), secret AS (SELECT 1 AS x) "
+            "SELECT x FROM a",
+            'WITH "SECRET" AS (SELECT 1 AS a) SELECT x FROM secret',
+            'WITH secret AS (SELECT 1 AS a) SELECT x FROM "SECRET"',
+            # Python lowers the Kelvin sign to "k"; PostgreSQL does not.
+            "WITH \u212aey AS (SELECT 1 AS a) SELECT x FROM key",
+        ],
+    )
+    def test_real_table_is_not_taken_for_a_cte(self, sql):
+        _expect_reject(sql, OutcomeReason.DISALLOWED_TABLE)
+
+    def test_cte_name_ignores_case_unless_quoted(self):
+        parse_and_validate(
+            'WITH Q AS (SELECT id FROM auth_permission), "R" AS (SELECT id FROM q) '
+            'SELECT id FROM "R"',
+            allowed_tables=ALLOWED,
+        )
+
     def test_cte_may_legitimately_shadow_whitelisted_name(self):
         # A CTE that shadows a WHITELISTED table name is fine: the CTE body
         # touches no real table, and the outer FROM resolves to the in-scope
@@ -709,6 +736,33 @@ class TestDisallowedFunction:
         _expect_reject(f"SELECT {fn}", OutcomeReason.DISALLOWED_FUNCTION)
 
 
+class TestFunctionsThatRunSqlText:
+    """They run SQL given as text, or read tables named nowhere in the query."""
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "ts_stat",
+            "Ts_Stat",
+            "pg_catalog.ts_stat",
+            '"ts_stat"',
+            "ts_rewrite",
+            "crosstab",
+            "crosstab2",
+            "connectby",
+            "xpath_table",
+            "schema_to_xml",
+            "schema_to_xmlschema",
+            "schema_to_xml_and_xmlschema",
+            "database_to_xml",
+            "database_to_xmlschema",
+            "database_to_xml_and_xmlschema",
+        ],
+    )
+    def test_rejected(self, name):
+        _expect_reject(f"SELECT {name}('SELECT 1')", OutcomeReason.DISALLOWED_FUNCTION)
+
+
 class TestInjectLimit:
     def test_appends_to_query_without_limit(self):
         ast = parse_and_validate(
@@ -831,3 +885,99 @@ class TestCheckOrdering:
         # `SELECT * FROM pg_class` could fire SELECT_STAR or SYSTEM_SCHEMA;
         # the catalog access is the more severe of the two.
         _expect_reject("SELECT * FROM pg_class", OutcomeReason.SYSTEM_SCHEMA)
+
+
+class TestRenderChecked:
+    """What runs is sqlglot's rewriting of the query: it is checked as well."""
+
+    def _render(self, sql, limit=11):
+        allowed = {"widget"}
+        ast = parse_and_validate(sql, allowed_tables=allowed).ast
+        return render_checked(ast, limit, allowed_tables=allowed, ban_select_star=True)
+
+    @pytest.mark.parametrize(
+        "payload, reason",
+        [
+            ("x); RESET ROLE; SELECT 1 --", OutcomeReason.MULTI_STATEMENT),
+            ("x), (SELECT max(a) FROM other) --", OutcomeReason.DISALLOWED_TABLE),
+            ("x), set_config(a, b, true) --", OutcomeReason.DISALLOWED_FUNCTION),
+            (
+                "x), DATE_BIN(a, b, ''c); RESET ROLE --'') --",
+                OutcomeReason.MULTI_STATEMENT,
+            ),
+        ],
+    )
+    def test_string_that_becomes_sql_is_rejected(self, payload, reason):
+        with pytest.raises(QueryRejectedError) as exc:
+            self._render(f"SELECT DATE_BIN(a, b, '{payload}') FROM widget")  # noqa: S608
+        assert exc.value.reason == reason
+
+    @pytest.mark.parametrize(
+        "call", ["\u017fet_config('role', 'none', true)", "t\u017f_stat('SELECT 1')"]
+    )
+    def test_denied_function_in_disguise_is_rejected(self, call):
+        """sqlglot writes function names in capitals: a long s becomes an S."""
+        with pytest.raises(QueryRejectedError) as exc:
+            self._render(f"SELECT {call} FROM widget")  # noqa: S608
+        assert exc.value.reason == OutcomeReason.DISALLOWED_FUNCTION
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            "(name).ts_stat",
+            "('x'::text).TS_STAT",
+            "(ARRAY['x'])[1].\"ts_stat\"",
+            "(SELECT 'x').pg_ls_dir",
+            "((name).ts_stat).word",
+        ],
+    )
+    def test_denied_function_in_attribute_notation_is_rejected(self, call):
+        """PostgreSQL reads `(value).f` as `f(value)`."""
+        with pytest.raises(QueryRejectedError) as exc:
+            self._render(f"SELECT {call} FROM widget w")  # noqa: S608
+        assert exc.value.reason == OutcomeReason.DISALLOWED_FUNCTION
+
+    def test_field_of_a_composite_value_is_allowed(self):
+        assert self._render("SELECT (w.address).city, w.version FROM widget w")
+
+    def test_sql_that_never_settles_is_rejected(self, monkeypatch):
+        spaces = count(1)
+        write = parser._to_sql
+        monkeypatch.setattr(
+            parser, "_to_sql", lambda *a, **k: write(*a, **k) + " " * next(spaces)
+        )
+        with pytest.raises(QueryRejectedError, match="changes its meaning") as exc:
+            self._render("SELECT id FROM widget")
+        assert exc.value.reason == OutcomeReason.PARSE_ERROR
+
+    @pytest.mark.parametrize(
+        "expr",
+        [
+            pytest.param("'a", id="unfinished-quote"),
+            pytest.param("SHA2(a, 'x\"')", id="unfinished-once-written"),
+            pytest.param('CAST(id AS zz(""))', id="reading-crashes"),
+            pytest.param("J_S_O_N_EXISTS(1, 'x', id)", id="writing-crashes"),
+        ],
+    )
+    def test_input_sqlglot_fails_on_is_a_parse_error(self, expr):
+        with pytest.raises(QueryRejectedError) as exc:
+            self._render(f"SELECT {expr} FROM widget")  # noqa: S608
+        assert exc.value.reason == OutcomeReason.PARSE_ERROR
+
+    def test_limit_cannot_be_commented_out(self):
+        sql = self._render("SELECT DATE_BIN(a, b, 'x) FROM widget --') FROM widget")
+        assert extract_limit(parse_one(sql, dialect="postgres")) == 11
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "SELECT id FROM widget",
+            "SELECT 'a; b -- c' AS x, \"a b\" FROM widget WHERE name LIKE 'it''s%'",
+            "WITH q AS (SELECT id FROM widget) SELECT count(*) FROM q LIMIT 5",
+            "SELECT id FROM widget UNION ALL SELECT id FROM widget ORDER BY 1",
+            "SELECT date_trunc('day', a), extract(epoch FROM b) FROM widget",
+            "SELECT a->>'k', a #>> '{x,y}', a::text, b::numeric(10, 2) FROM widget",
+        ],
+    )
+    def test_honest_query_settles(self, sql):
+        assert self._render(sql).endswith("LIMIT 11")

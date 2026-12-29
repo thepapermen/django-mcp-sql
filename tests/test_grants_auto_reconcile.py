@@ -32,6 +32,7 @@ def patched_grants():
         patch("mcp_sql.grants.has_role_membership") as has_membership,
         patch("mcp_sql.grants.declared_tables") as declared_tables,
         patch("mcp_sql.grants.granted_tables") as granted_tables,
+        patch("mcp_sql.grants.granted_columns", return_value={}),
         patch("mcp_sql.grants.connection") as connection,
     ):
         role_exists.return_value = True

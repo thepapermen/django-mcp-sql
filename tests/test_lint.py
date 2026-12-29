@@ -60,7 +60,7 @@ def patched_path_root(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def whitelist_fake_model(settings):
+def whitelist_fake_model(settings, request):
     settings.MCP_SQL = {
         **settings.MCP_SQL,
         "PROFILES": {
@@ -68,7 +68,7 @@ def whitelist_fake_model(settings):
                 "ROLE": "mcp_readonly_role",
                 "PERMISSION_CODENAME": "use_mcp_session",
                 "GROUP_NAME": "mcp_sql_users",
-                "ALLOWED_MODELS": ["fake_app.AddColumn"],
+                "ALLOWED_MODELS": [getattr(request, "param", "fake_app.AddColumn")],
             }
         },
     }
@@ -86,6 +86,12 @@ class TestMcpSqlLint:
             _run_lint()
             run.assert_not_called()
 
+    @pytest.mark.parametrize(
+        "whitelist_fake_model",
+        ["fake_app.AddColumn", ("fake_app.AddColumn", {"exclude": ["secret"]})],
+        ids=["plain", "restricted"],
+        indirect=True,
+    )
     def test_fails_on_unannotated_addfield(
         self, patched_path_root, whitelist_fake_model
     ):

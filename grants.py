@@ -5,12 +5,14 @@ It loops `MCP_SQL["PROFILES"]`, reconciling each profile's role against
 that profile's whitelist independently (per-role drift — never global).
 
 - `strict=True`: preflight failures (role missing, no membership, self-
-  referential whitelist) raise `GrantsReconcileError`. Used by the
+  referential whitelist, unusable column rule) raise
+  `GrantsReconcileError`. Used by the
   `mcp_sql_grants` deploy-pipeline command.
 - `strict=False`: env-level preflight failures (role missing,
   no membership) log a WARNING and return an empty `DriftDiff` with
   `skipped_reason` set. Code-level misconfigs (self-referential
-  whitelist) raise regardless. Used by the `post_migrate` signal so a
+  whitelist, unusable column rule) raise regardless. Used by the
+  `post_migrate` signal so a
   fresh environment without `role_setup.sql` does not crash `migrate`.
 - `apply=True`: also execute the GRANT / REVOKE statements implied by the
   diff. `apply=False` is read-only; the returned `DriftDiff` describes
@@ -22,22 +24,36 @@ adding "what would change" output to the apply command is a one-line
 edit, not a refactor.
 """
 
+import contextlib
 import logging
+from collections.abc import Collection
+from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field
+from typing import TYPE_CHECKING
+from typing import Any
 
 from django.apps import apps
 from django.db import connection
 from django.db import transaction
 from mcp_sql.conf import Profile
 from mcp_sql.conf import mcp_sql_settings
+from mcp_sql.parser import SYSTEM_SCHEMAS
+
+if TYPE_CHECKING:
+    from django.db.backends.utils import CursorWrapper
+    from django.db.models import Field
 
 logger = logging.getLogger(__name__)
+
+PG_MAX_NAME_BYTES = 63
 
 
 class GrantsReconcileError(Exception):
     """Strict-mode preflight failure (role missing, no membership) or
-    code-level misconfiguration (self-referential whitelist)."""
+    code-level misconfiguration (self-referential whitelist, a column rule
+    that does not resolve), or a restricted table whose actual rights are not
+    the declared ones."""
 
 
 def _verify_default_alias() -> None:
@@ -69,7 +85,11 @@ class ProfileDrift:
 
     - `granted`, `revoked`: sorted `db_table` names to grant / revoke on
       this profile's role (with `apply=False`) or that were granted /
-      revoked (with `apply=True`).
+      revoked (with `apply=True`). A revoke takes the table right and every
+      column right with it.
+    - `granted_columns`: the same for column rights, `{db_table: columns}`.
+      A restricted table that is too open is in `revoked` AND here, with all
+      its declared columns: it is closed first, then opened per column.
     - `skipped_reason`: non-empty in lenient mode when this profile's
       env-level preflight failed (`"role_missing"` / `"no_membership"`);
       both action lists are empty and the apply path is a no-op for it.
@@ -77,11 +97,12 @@ class ProfileDrift:
 
     granted: list[str] = field(default_factory=list)
     revoked: list[str] = field(default_factory=list)
+    granted_columns: dict[str, list[str]] = field(default_factory=dict)
     skipped_reason: str = ""
 
     @property
     def changed(self) -> bool:
-        return bool(self.granted or self.revoked)
+        return bool(self.granted or self.revoked or self.granted_columns)
 
 
 @dataclass
@@ -98,7 +119,13 @@ class DriftDiff:
 
     @property
     def granted(self) -> list[str]:
-        return sorted({t for d in self.per_profile.values() for t in d.granted})
+        return sorted(
+            {
+                t
+                for d in self.per_profile.values()
+                for t in (*d.granted, *d.granted_columns)
+            }
+        )
 
     @property
     def revoked(self) -> list[str]:
@@ -109,7 +136,9 @@ class DriftDiff:
         """Total GRANTs across profiles — a table two roles both need counts
         twice here, matching the number of statements actually executed
         (unlike `granted`, which dedupes table names for display)."""
-        return sum(len(d.granted) for d in self.per_profile.values())
+        return sum(
+            len(d.granted) + len(d.granted_columns) for d in self.per_profile.values()
+        )
 
     @property
     def revoked_count(self) -> int:
@@ -148,21 +177,149 @@ def declared_tables(profile: Profile) -> dict[str, str]:
     return out
 
 
+def restricted_tables(profile: Profile) -> set[str]:
+    """The `db_table` names whose entry carries a column rule."""
+    return {apps.get_model(entry)._meta.db_table for entry in profile.column_rules}
+
+
+def own_fields(model: Any) -> list[Any]:
+    """The fields with a column in the model's OWN table: none inherited from a
+    parent with its own table. `concrete_model`: a proxy model has none itself."""
+    return list(model._meta.concrete_model._meta.local_concrete_fields)
+
+
+def readable_columns(profile: Profile) -> dict[str, dict[str, "Field[Any, Any]"]]:
+    """Resolve the profile's column rules to `{db_table: {column: field}}`,
+    restricted tables only.
+
+    Rules name Django fields (`workspace`, not `workspace_id`) with a column in
+    the model's OWN table (see `own_fields`). Any other name raises, so a typo
+    can never leave a column open.
+    """
+    tables = declared_tables(profile) if profile.column_rules else {}
+    out: dict[str, dict[str, Field[Any, Any]]] = {}
+    for entry, rule in profile.column_rules.items():
+        table = tables[entry]
+        where = f"ALLOWED_MODELS entry {entry!r} of profile {profile.name!r}"
+        if list(tables.values()).count(table) > 1:
+            msg = (
+                f"{where} restricts the columns of table {table!r}, which another "
+                "entry of the profile also exposes. Keep one entry per table."
+            )
+            raise GrantsReconcileError(msg)
+        if len(table.encode()) > PG_MAX_NAME_BYTES:
+            msg = (
+                f"{where}: table name {table!r} is longer than PostgreSQL's "
+                f"{PG_MAX_NAME_BYTES} bytes. PostgreSQL cuts it, so the table's "
+                "rights cannot be checked by this name. Shorten `db_table`."
+            )
+            raise GrantsReconcileError(msg)
+        own = {f.name: f for f in own_fields(apps.get_model(entry))}
+        ((option, names),) = rule.items()
+        unknown = sorted(set(names) - own.keys())
+        if unknown:
+            msg = (
+                f"{where}: {option!r} names {unknown!r}, not a field with a column "
+                f"in table {table!r}. Its fields: {', '.join(sorted(own))}."
+            )
+            raise GrantsReconcileError(msg)
+        kept = names if option == "fields" else own.keys() - set(names)
+        if not kept:
+            msg = f"{where}: 'exclude' leaves no readable column."
+            raise GrantsReconcileError(msg)
+        # Cut as PostgreSQL cuts it: at 63 bytes, never inside a character.
+        out[table] = {
+            f.column.encode()[:PG_MAX_NAME_BYTES].decode(errors="ignore"): f
+            for n, f in own.items()
+            if n in kept
+        }
+    return out
+
+
 def granted_tables(role: str) -> set[str]:
-    """The public-schema tables on which `role` currently holds SELECT."""
+    """The tables on which `role` currently holds SELECT, of those an
+    unqualified name reaches: the ones GRANT and REVOKE act on.
+
+    Not from `information_schema`: it leaves out materialized views."""
     _verify_default_alias()
     with connection.cursor() as cur:
         cur.execute(
             """
-            SELECT table_name
-            FROM information_schema.role_table_grants
-            WHERE grantee = %s
-              AND privilege_type = 'SELECT'
-              AND table_schema = 'public'
+            SELECT c.relname
+            FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            CROSS JOIN LATERAL aclexplode(c.relacl) AS acl
+            WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
+              AND pg_table_is_visible(c.oid)
+              AND n.nspname <> ALL(%s)
+              AND acl.grantee = (SELECT oid FROM pg_roles WHERE rolname = %s)
+              AND acl.privilege_type = 'SELECT'
             """,
-            [role],
+            [list(SYSTEM_SCHEMAS), role],
         )
         return {row[0] for row in cur.fetchall()}
+
+
+def granted_columns(role: str) -> dict[str, set[str]]:
+    """`{table: columns}` on which `role` holds a column-level SELECT grant, for
+    the same tables as `granted_tables`.
+
+    Not from `information_schema.column_privileges`: it also lists every column
+    of a table granted as a whole."""
+    _verify_default_alias()
+    out: dict[str, set[str]] = {}
+    with connection.cursor() as cur:
+        cur.execute(
+            """
+            SELECT c.relname, a.attname
+            FROM pg_attribute a
+            JOIN pg_class c ON c.oid = a.attrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            CROSS JOIN LATERAL aclexplode(a.attacl) AS acl
+            WHERE pg_table_is_visible(c.oid)
+              AND n.nspname <> ALL(%s)
+              AND NOT a.attisdropped
+              AND acl.grantee = (SELECT oid FROM pg_roles WHERE rolname = %s)
+              AND acl.privilege_type = 'SELECT'
+            """,
+            [list(SYSTEM_SCHEMAS), role],
+        )
+        for table, column in cur.fetchall():
+            out.setdefault(table, set()).add(column)
+    return out
+
+
+def tables_open_beyond(
+    cur: "CursorWrapper", role: str, readable: Mapping[str, Collection[str]]
+) -> dict[str, str]:
+    """The tables of `readable` (`{db_table: columns}`) with any OTHER column
+    `role` can read, as `{db_table: "schema.table"}`.
+
+    Asks for the role's effective right, so one held through PUBLIC or another
+    role counts too. Covers every schema the role can use, since a query may name
+    the schema, but not the system ones: the parser refuses them, and everyone
+    can read `information_schema.domains`."""
+    cur.execute(
+        """
+        SELECT c.relname, n.nspname, a.attname
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        JOIN pg_attribute a ON a.attrelid = c.oid
+        WHERE c.relname = ANY(%s)
+          AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+          AND n.nspname <> ALL(%s)
+          AND a.attnum > 0
+          AND NOT a.attisdropped
+          AND has_schema_privilege(%s::name, n.oid, 'USAGE')
+          AND has_column_privilege(%s::name, c.oid, a.attnum, 'SELECT')
+        """,
+        [list(readable), list(SYSTEM_SCHEMAS), role, role],
+    )
+    return {
+        table: f"{schema}.{table}"
+        for table, schema, column in cur.fetchall()
+        if column not in readable[table]
+    }
 
 
 def role_exists(role: str) -> bool:
@@ -261,18 +418,22 @@ def reconcile_grants(*, strict: bool, apply: bool) -> DriftDiff:
 
     See module docstring for the strict/apply matrix. Returns a
     `DriftDiff` whose `per_profile` maps each profile name to its
-    `ProfileDrift`. Self-referential whitelist entries and view-parity
-    drift always raise (`GrantsReconcileError`) — those are code-level
-    misconfigurations, not env-level state. In strict mode a missing role
-    or membership raises; in lenient mode that profile is skipped with a
-    WARNING and the others are still reconciled.
+    `ProfileDrift`. Self-referential whitelist entries, unusable column rules
+    and view-parity drift always raise (`GrantsReconcileError`) — those are
+    code-level misconfigurations, not env-level state. So does an apply that
+    leaves a restricted table's rights other than declared. In strict mode a
+    missing role or membership raises; in lenient mode that profile is skipped
+    with a WARNING and the others are still reconciled.
+
+    An apply is all or nothing: when one profile fails, no profile is changed.
     """
     _verify_default_alias()
     result = DriftDiff()
-    for profile in mcp_sql_settings.profiles().values():
-        result.per_profile[profile.name] = _reconcile_profile(
-            profile, strict=strict, apply=apply
-        )
+    with transaction.atomic() if apply else contextlib.nullcontext():
+        for profile in mcp_sql_settings.profiles().values():
+            result.per_profile[profile.name] = _reconcile_profile(
+                profile, strict=strict, apply=apply
+            )
     return result
 
 
@@ -291,6 +452,10 @@ def _reconcile_profile(profile: Profile, *, strict: bool, apply: bool) -> Profil
             f"{bad!r}. Remove these entries from the profile's ALLOWED_MODELS."
         )
         raise GrantsReconcileError(msg)
+    # Before the role checks, so that a bad column rule raises even where they
+    # skip. Not when an app is not installed: then no rule can be checked yet.
+    with contextlib.suppress(LookupError):
+        readable_columns(profile)
 
     if not role_exists(profile.role):
         msg = (
@@ -322,17 +487,83 @@ def _reconcile_profile(profile: Profile, *, strict: bool, apply: bool) -> Profil
     # statements against an out-of-sync view.
     _verify_view_parity(profile)
 
-    declared = set(declared_tables(profile).values())
-    current = granted_tables(profile.role)
-    drift = ProfileDrift(
-        granted=sorted(declared - current),
-        revoked=sorted(current - declared),
-    )
+    drift = _role_drift(profile)
     if apply and drift.changed:
-        role = profile.role
-        with transaction.atomic(), connection.cursor() as cur:
-            for table in drift.granted:
-                cur.execute(f'GRANT SELECT ON "{table}" TO {role};')
-            for table in drift.revoked:
-                cur.execute(f'REVOKE SELECT ON "{table}" FROM {role};')  # noqa: S608
+        with connection.cursor() as cur:
+            for statement in grant_statements(profile.role, drift):
+                cur.execute(statement)
+            _verify_applied_column_rights(profile)
     return drift
+
+
+def _role_drift(profile: Profile) -> ProfileDrift:
+    """Compare the profile's declared tables and columns with its role's
+    rights as they stand now."""
+    role = profile.role
+    declared = set(declared_tables(profile).values())
+    readable = readable_columns(profile)
+    whole_tables = granted_tables(role)
+    held_columns = granted_columns(role)
+    too_open: set[str] = set()
+    if readable:
+        with connection.cursor() as cur:
+            too_open = tables_open_beyond(cur, role, readable).keys() | (
+                whole_tables & readable.keys()
+            )
+    # A too-open table is revoked first, so nothing on it counts as held.
+    missing = {
+        table: sorted(
+            wanted.keys()
+            - (set() if table in too_open else held_columns.get(table, set()))
+        )
+        for table, wanted in sorted(readable.items())
+    }
+    return ProfileDrift(
+        granted=sorted(declared - readable.keys() - whole_tables),
+        revoked=sorted(((whole_tables | held_columns.keys()) - declared) | too_open),
+        granted_columns={table: names for table, names in missing.items() if names},
+    )
+
+
+def _quote(identifier: str) -> str:
+    return '"' + identifier.replace('"', '""') + '"'
+
+
+def grant_statements(role: str, drift: ProfileDrift) -> list[str]:
+    """The statements that remove `drift`, REVOKEs first.
+
+    The order is load-bearing: REVOKE on the table takes its column rights too,
+    so the declared columns must be granted after it."""
+    revokes = [
+        f"REVOKE SELECT ON {_quote(t)} FROM {role};"  # noqa: S608
+        for t in drift.revoked
+    ]
+    # Declared by the consumer's own model, so not escaped: `schema"."table` is a
+    # known way to name a table of another schema in Django.
+    grants = [f'GRANT SELECT ON "{t}" TO {role};' for t in drift.granted]
+    for table, columns in drift.granted_columns.items():
+        names = ", ".join(_quote(c) for c in columns)
+        grants.append(f"GRANT SELECT ({names}) ON {_quote(table)} TO {role};")
+    return revokes + grants
+
+
+def _verify_applied_column_rights(profile: Profile) -> None:
+    """Raise (rolling the apply back) if a restricted table still differs.
+
+    PostgreSQL only warns when a login may not change a privilege, and REVOKE
+    cannot take away what the role holds through PUBLIC or another role."""
+    if not profile.column_rules:
+        return
+    left = _role_drift(profile)
+    tables = restricted_tables(profile) & (
+        set(left.revoked) | set(left.granted_columns)
+    )
+    if tables:
+        msg = (
+            f"Column rights of role {profile.role} on {', '.join(sorted(tables))} "
+            "still differ from ALLOWED_MODELS after GRANT / REVOKE; nothing was "
+            "applied. Run as the table owner, and check for "
+            "rights the role holds through PUBLIC, through another role, or on "
+            "a table of the same name in another schema."
+        )
+        raise GrantsReconcileError(msg)

@@ -59,8 +59,8 @@ Operational runbooks: `docs/role-setup.md` (DB role + grants) and
 | `management/commands/mcp_sql_smoke.py` | Smoke check, two modes. Default: role/grants contract — opens `mcp_readonly`, enters the read-only session, verifies guard GUCs, asserts the audit table is unreadable, asserts a write is rejected. `--run-query "<sql>"`: drives the executor end-to-end (parser → LIMIT N+1 → readonly tx → row caps → audit). |
 | `schemas.py` | `QueryResult` dataclass + `OutcomeReason` short-code vocabulary + `HINTS` map (agent-facing text per reason + truncation hint). Reused by the MCP transport layer. |
 | `fencing.py` | `fence_query_result(payload)` — wraps `run_query`'s untrusted, DB-sourced fields (`rows`, and `error` when set) in a per-response random-UUID `<untrusted-data-…>` XML fence plus a `data_handling` instruction, so injected DB content (email subjects, contact names, comments, …) can't forge the boundary and be read as agent instructions. Pure-Python / Django-free (travels with the package); called from the `run_query` tool closure in `views/mcp_endpoint.py`. |
-| `parser.py` | `parse_and_validate(raw_sql, *, allowed_tables, ban_select_star=True) -> ParsedQuery` and `inject_limit(ast, n) -> Expression`. sqlglot-backed AST validators: single statement (trailing `;` and comments are stripped), SELECT-shaped root, no `SELECT *`, no writeable CTE, no SELECT INTO/RETURNING, no OFFSET / FETCH / FOR UPDATE / FOR SHARE, no set-returning / table functions in the projection (`generate_series` / `unnest` via the `exp.GenerateSeries` / `exp.UDTF` base classes, the json/regexp expanders via the `DENIED_SRF_FUNCTIONS` name set — both escape the empty-name FROM-Table guard; not exhaustive of every PG SRF, the `statement_timeout` + LIMIT backstop covers anything unlisted), scope-aware table whitelist (a CTE name only masks a table reference when that CTE is **in scope** for it — `_resolves_to_cte`; a flat global CTE-name set let an inner CTE shadow an outer-scope real table), system-schema reject (`pg_*` / `information_schema`), function deny-list (exact: `copy`, `current_setting`, `set_config`; prefix: `dblink_*`, `lo_*`, `pg_*`, `has_*`). Raises `QueryRejectedError(reason, detail)`. |
-| `executor.py` | `run_query(*, user, raw_sql, limit=None, token_id="", client_ip=None) -> QueryResult`. Pipeline: parse → extract user's SQL `LIMIT N` → resolve effective cap as `min(kwarg, sql_LIMIT, HARD_LIMIT)` defaulting to `DEFAULT_LIMIT` (`limit=0` short-circuits without touching DB) → inject `LIMIT N+1` → open `mcp_readonly` tx → `enter_readonly_session` → execute → per-cell + total byte caps → write one `MCPQueryLog` row → return. Every code path (parser reject, executor error, timeout, success, `limit=0` short-circuit, `ExecutorMisconfiguredError`) writes exactly one audit row. The audit row carries `raw_sql`, `normalized_sql`, `wrapped_sql`, `row_count`, `result_bytes`, `duration_ms`, `decision`, and `rejection_reason` — never the actual row contents (privacy / retention concern on a CRM with shipper PII). |
+| `parser.py` | `parse_and_validate(raw_sql, *, allowed_tables, ban_select_star=True) -> ParsedQuery` and `render_checked(ast, limit, ...) -> str`, which writes the SQL to execute (LIMIT injected by `inject_limit`) and runs every check on it again. sqlglot-backed AST validators: single statement (trailing `;` and comments are stripped), SELECT-shaped root, no `SELECT *`, no writeable CTE, no SELECT INTO/RETURNING, no OFFSET / FETCH / FOR UPDATE / FOR SHARE, no set-returning / table functions in the projection (`generate_series` / `unnest` via the `exp.GenerateSeries` / `exp.UDTF` base classes, the json/regexp expanders via the `DENIED_SRF_FUNCTIONS` name set — both escape the empty-name FROM-Table guard; not exhaustive of every PG SRF, the `statement_timeout` + LIMIT backstop covers anything unlisted), scope-aware table whitelist (a CTE name only masks a table reference when that CTE is **in scope** for it — `_resolves_to_cte`; a flat global CTE-name set let an inner CTE shadow an outer-scope real table), system-schema reject (`pg_*` / `information_schema`), function deny-list (exact: `copy`, `current_setting`, `set_config`, the functions that run SQL text given to them such as `ts_stat`; prefix: `dblink_*`, `lo_*`, `pg_*`, `has_*`, `crosstab*`; also when called as `(value).name`). Raises `QueryRejectedError(reason, detail)`. |
+| `executor.py` | `run_query(*, user, profile, raw_sql, limit=None, token_id="", client_ip=None, client_redirect="") -> QueryResult`. Pipeline: parse → extract user's SQL `LIMIT N` → resolve effective cap as `min(kwarg, sql_LIMIT, HARD_LIMIT)` defaulting to `DEFAULT_LIMIT` (`limit=0` short-circuits without touching DB) → inject `LIMIT N+1` and check the rewritten SQL again (`parser.render_checked`: some sqlglot functions write a string argument back unquoted, so the text that runs must pass the same checks as the caller's) → open `mcp_readonly` tx → `enter_readonly_session` → check column rights (profiles with column rules only) → execute → per-cell + total byte caps → write one `MCPQueryLog` row → return. Every code path (parser reject, executor error, timeout, success, `limit=0` short-circuit, `ExecutorMisconfiguredError`) writes exactly one audit row. The audit row carries `raw_sql`, `normalized_sql`, `wrapped_sql`, `row_count`, `result_bytes`, `duration_ms`, `decision`, and `rejection_reason` — never the actual row contents (privacy / retention concern on a CRM with shipper PII). |
 | `observability.py` | `record_query_volume(*, user_id, decision, user_label="")` — per-(user, decision, window) fixed-window cache counters (mirrors `throttle`'s `cache.add`+`incr` primitive), called from `executor._audit_safely` on every audited row. Emits ONE `logger.error` (Sentry event) at each crossing of `MCP_SQL["VOLUME_ALERT_THRESHOLDS"][decision][window]` (hour + day, allowed + rejected). ALERTS, never blocks; fail-open on cache trouble. The alert names the user (pk + `get_username()`); it never logs SQL. |
 | `oauth.py` | `MCPOAuth2Validator` — rejects any client_id that isn't the `mcp-sql` Application and any scope set that isn't `{"mcp:sql"}`. |
 | `auth.py` | `MCPOAuth2Authentication` — DRF auth class subclassing DOT's `OAuth2Authentication` with per-request re-validation of `is_active`, `is_mfa_enabled`, and an unambiguous single-profile assignment via `resolve_profile` (binds `request.mcp_profile`; a revoked assignment, ambiguity, or removed MFA device invalidates outstanding tokens immediately, without waiting for the 6h hard cap). The view layers `@permission_classes([IsAuthenticated])` on top of this so the package's "you must be authenticated" contract is self-contained — anonymous fall-through is rejected by the view's own decorator, never by the consumer's `REST_FRAMEWORK["DEFAULT_PERMISSION_CLASSES"]` (stock DRF defaults to `AllowAny`, which would silently let probes reach the bridge and break OAuth bootstrap). **Mounted only on `/mcp/sql/`**; never added to `REST_FRAMEWORK["DEFAULT_AUTHENTICATION_CLASSES"]`. |
@@ -86,7 +86,8 @@ A single nested dict `MCP_SQL`, validated on startup by
 numerics, `DEFAULT_LIMIT <= HARD_LIMIT`, at-least-one profile with
 non-empty + cross-profile-unique ROLE / PERMISSION_CODENAME / GROUP_NAME,
 and the `app_label.ModelName` format on every profile's `ALLOWED_MODELS`
-entry. Model resolution itself is deferred to runtime so optional installs
+entry (with the shape of its column rule, if any, and no model listed twice).
+Model and field resolution itself is deferred to runtime so optional installs
 and load-order edge cases don't crash boot.
 
 ```python
@@ -96,6 +97,8 @@ MCP_SQL = {
             "ROLE": "mcp_readonly_role",  # NOLOGIN PG role entered via SET LOCAL ROLE
             "PERMISSION_CODENAME": "use_mcp_session",   # mcp_sql.<codename>
             "GROUP_NAME": "mcp_sql_users",
+            # "app.Model", or ("app.Model", {"exclude": ["secret"]}) /
+            # ("app.Model", {"fields": ["id", "name"]}) — see "Column rights".
             "ALLOWED_MODELS": [...],
             # "SESSION_CONTEXT": "dotted.path",  # optional dormant per-row hook
         },
@@ -225,10 +228,11 @@ the base diff** — env-specific entries are the highest-risk place to
 widen the surface.
 
 Each entry resolves at apply / check time to its `Model._meta.db_table`.
-`mcp_sql_grants --apply` emits **table-level** SELECT grants (no
-column-level grants). For sensitive subsets where exposing the full
-table would leak passwords, encrypted credentials, or other PII, use
-the **curated-PG-view pattern** below. Annotate sensitive whitelisted
+A plain entry gets a **table-level** SELECT grant: every column, including
+ones added later. Where exposing the full table would leak passwords,
+encrypted credentials, or other PII, restrict the entry's columns
+(**Column rights**) or use the **curated-PG-view pattern**, both below.
+Annotate sensitive whitelisted
 models with `# MCP-EXPOSED: review carefully when adding fields` so
 column-add reviewers see the cue. The `mcp_sql_lint` management
 command is a **local pre-commit aid**, not a CI gate — run it manually
@@ -236,6 +240,69 @@ before opening a PR that adds columns to a whitelisted model.
 It may be wired into the pipelines once the gate's signal-to-noise
 is proven on real PRs; until then "I forgot to run it" is recoverable
 on review, not at merge time.
+
+## Column rights
+
+An `ALLOWED_MODELS` entry may be a pair that limits the readable columns:
+
+```python
+"ALLOWED_MODELS": [
+    "app.Plain",                                  # the whole table
+    ("app.Other", {"exclude": ["secret"]}),       # every column but these
+    ("app.Sensitive", {"fields": ["id", "name"]}),  # only these
+]
+```
+
+Names are Django **field** names (`owner`, not `owner_id`) with a column in the
+model's own table: a many-to-many field or one inherited from a parent model
+with its own table belongs to another table, which is exposed only by its own
+entry. `grants.readable_columns` is the one place the names become columns; the
+grants step, drift, `describe_table` and the executor all use it. A name that
+does not resolve stops the grants step, and every query of the profile.
+
+**PostgreSQL enforces it.** `mcp_sql_grants --apply` issues
+`GRANT SELECT (col, ...)`, so `t.*`, whole-row references, `to_jsonb(t)`,
+`WHERE secret ...`, joins and functions that run SQL text are all denied by the
+database. The parser does not look at column names. When a table changes from
+whole to restricted, the table right is revoked first, in the same transaction:
+while a role holds SELECT on the table, column rights change nothing. The
+apply then re-reads the rights and rolls back if a restricted table still
+differs.
+
+`describe_table` lists every table by database column name (`owner_id`), the name
+a query must use, and only the table's own columns: a field inherited from a
+parent model with its own table is listed under the parent's table.
+
+**It fails closed.** Changing the setting alone changes no right. So before
+every query of a profile with column rules the executor asks PostgreSQL, inside
+the read transaction, whether the role can read any other column of any
+restricted table (`grants.tables_open_beyond`: effective rights, so grants
+through PUBLIC or another role count, and same-named tables in other schemas
+too). If so, the query is refused as `misconfigured`; the table is named in the
+audit row and the ERROR log. This holds for ALL queries of the profile, also on
+its unrestricted tables: a function, a view or an operator can read a table the
+query does not name, so its text cannot tell which tables it reads. The cost is
+one catalog query per `run_query` (well under a millisecond on a small
+database). Profiles without column rules pay nothing. The check and the query
+are two statements: a right widened by hand in the instant between them can
+still serve that one query.
+
+**Which to use.** Column rights need no view, model or migration, and joins and
+the ORM model stay as they are: right when some columns of a table must stay
+hidden. A curated view can also filter rows, rename, and compute (`has_token`
+instead of the token), and leaves the base table wholly closed.
+
+**What column rights do not protect against:**
+
+- The same value stored elsewhere: copied to another column, a JSON field, a
+  history table, or read with its owner's rights by a view on the whitelist or
+  by a `SECURITY DEFINER` function.
+- New columns under `exclude`: a column added to the model becomes readable at
+  the next `mcp_sql_grants --apply`. With `fields` it stays closed until
+  listed. Prefer `fields` for a table that holds secrets.
+- The column's existence. PostgreSQL error messages may confirm or suggest a
+  column name; values are what is protected.
+- Rows. Every row of the readable columns is visible.
 
 ## Curated-view pattern
 
@@ -342,14 +409,9 @@ Steps:
 3. **Whitelist entry** in the exposing profile's `MCP_SQL["PROFILES"][<name>]["ALLOWED_MODELS"]`: `"<owning_app>.MCP<View>"`. Remove the underlying `<owning_app>.<Model>` if it was there.
 4. **Run `check-migrations`** to confirm the state graph is in sync ("No changes detected" — not "Would create migrations for ..."). Then **run `mcp_sql_grants --apply`** so `mcp_readonly_role` gets SELECT on the new view.
 
-Why not column-level GRANTs instead? Postgres supports `GRANT SELECT
-(col1, col2, ...) ON table TO role`, which would obviate both view and
-model. The reason we don't: `grants.declared_tables()` and
-`mcp_sql_grants --apply` operate at table granularity today; rewriting
-for columns is a real chunk of work. The view + unmanaged-model pair is
-the standard Django idiom and is more legible — a `git diff` on a single
-view migration shows "we expose these N columns" at a glance, vs
-column-level grants scattered in tooling state.
+When only some columns must stay hidden, **Column rights** above does it without
+a view or a model. The view is the choice when rows must be filtered or values
+derived, or when one reviewed migration should show the exact exposed shape.
 
 ## OAuth surface
 
@@ -683,7 +745,9 @@ The load-bearing invariants and footguns, grouped by layer:
   `row_count=0`. `limit=-N` is clamped to 0 via `max(0, min(limit, HARD))`.
 - **Misconfig vs execution-error audit distinction.** An operator-level
   `ExecutorMisconfiguredError` (alias absent or alias-resolves-wrong) writes an
-  audit row with `rejection_reason='misconfigured'`. Real PG errors use
+  audit row with `rejection_reason='misconfigured'`. So does a query refused
+  because the role can read more of a column-restricted table than declared.
+  Real PG errors use
   `'execution_error'`. The per-user volume tripwire (`observability.py`)
   reads `decision` + the closed reason vocabulary, not `error` text.
 - **Hint vocabulary stays Django-free.** `schemas.py` does NOT import

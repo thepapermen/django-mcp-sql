@@ -28,6 +28,8 @@ from mcp_sql import fencing
 from mcp_sql import grants
 from mcp_sql.auth import MCPOAuth2Authentication
 from mcp_sql.conf import mcp_sql_settings
+from mcp_sql.schemas import HINTS
+from mcp_sql.schemas import OutcomeReason
 from mcp_sql.schemas import ToolName
 from rest_framework.decorators import api_view
 from rest_framework.decorators import authentication_classes
@@ -304,7 +306,7 @@ def _build_mcp_server(
         `name` is a `db_table` value as returned by `list_tables`. Returns
         `{"columns": {col: {type, null, primary_key}, ...}}`. Rejects
         tables not on the MCP whitelist — `pg_*` and other catalogs are
-        unreachable.
+        unreachable. Lists only the columns this surface may read.
         """
         tables = grants.declared_tables(profile)
         # Audit MUST precede the whitelist check: every call (hit or miss) is
@@ -327,14 +329,22 @@ def _build_mcp_server(
             return {"error": f"Table '{name}' is not on the MCP whitelist."}
         model_label = next(label for label, t in tables.items() if t == name)
         model = django_apps.get_model(model_label)
+        # By column, not field name: the names a query must use.
+        columns = {f.column: f for f in grants.own_fields(model)}
+        if name in grants.restricted_tables(profile):
+            try:
+                columns = grants.readable_columns(profile)[name]
+            except grants.GrantsReconcileError:
+                # Its text may name a hidden field; `mcp_sql_grants` shows it.
+                return {"error": HINTS[OutcomeReason.MISCONFIGURED]}
         return {
             "columns": {
-                f.name: ColumnInfo(
+                key: ColumnInfo(
                     type=type(f).__name__,
                     null=bool(f.null),
                     primary_key=bool(f.primary_key),
                 )
-                for f in model._meta.fields
+                for key, f in columns.items()
             }
         }
 

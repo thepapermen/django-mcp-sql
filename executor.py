@@ -5,6 +5,7 @@ limit-clamp / truncation contract, and the raw-PG-error policy."""
 
 import json
 import logging
+import re
 from collections.abc import Sequence
 from time import perf_counter_ns
 from typing import TYPE_CHECKING
@@ -20,12 +21,16 @@ from mcp_sql import observability
 from mcp_sql.conf import Profile
 from mcp_sql.conf import mcp_sql_config
 from mcp_sql.conf import mcp_sql_settings
+from mcp_sql.grants import GrantsReconcileError
 from mcp_sql.grants import declared_tables
+from mcp_sql.grants import readable_columns
+from mcp_sql.grants import restricted_tables
+from mcp_sql.grants import tables_open_beyond
 from mcp_sql.models import MCPQueryLog
 from mcp_sql.parser import QueryRejectedError
 from mcp_sql.parser import extract_limit
-from mcp_sql.parser import inject_limit
 from mcp_sql.parser import parse_and_validate
+from mcp_sql.parser import render_checked
 from mcp_sql.schemas import HINTS
 from mcp_sql.schemas import Cell
 from mcp_sql.schemas import OutcomeReason
@@ -37,10 +42,12 @@ if TYPE_CHECKING:
     import datetime
 
     from django.contrib.auth.models import AbstractBaseUser
+    from django.db.backends.utils import CursorWrapper
 
 logger = logging.getLogger(__name__)
 
 PG_QUERY_CANCELED_SQLSTATE = "57014"
+PG_INSUFFICIENT_PRIVILEGE_SQLSTATE = "42501"
 PER_CELL_BYTE_CAP = 4096
 TRUNCATION_MARK = "…[truncated]"
 
@@ -51,10 +58,10 @@ class ExecutorMisconfiguredError(RuntimeError):
     Operator error, not a query failure — but a `MCPQueryLog` row is written
     before raising so the daily-volume alert and incident triage have one
     place to look. The row is `decision='rejected'`, `rejection_reason=
-    'execution_error'`, `error=<misconfig reason>`."""
+    'misconfigured'`, `error=<misconfig reason>`."""
 
 
-def run_query(  # noqa: PLR0913, PLR0915 — linear audited pipeline by design
+def run_query(  # noqa: PLR0911, PLR0913, PLR0915 — linear audited pipeline by design
     *,
     user: "AbstractBaseUser",
     profile: Profile,
@@ -103,22 +110,15 @@ def run_query(  # noqa: PLR0913, PLR0915 — linear audited pipeline by design
             ban_select_star=ban_select_star,
         )
     except QueryRejectedError as exc:
-        _audit_safely(
+        return _reject(
+            exc,
             user=user,
-            profile=profile.name,
+            profile=profile,
             token_id=token_id,
-            decision=MCPQueryLog.DECISION_REJECTED,
-            rejection_reason=exc.reason,
             raw_sql=raw_sql,
             started_at=started_at,
             client_ip=client_ip,
             client_redirect=client_redirect,
-            error=exc.detail,
-        )
-        return QueryResult(
-            rejection_reason=exc.reason,
-            hint=HINTS.get(exc.reason, ""),
-            error=exc.detail,
         )
 
     # Effective row cap = min(kwarg, SQL LIMIT, HARD_LIMIT), defaulting
@@ -150,35 +150,25 @@ def run_query(  # noqa: PLR0913, PLR0915 — linear audited pipeline by design
             client_redirect=client_redirect,
         )
         return QueryResult(row_count=0, duration_ms=0)
-    # LIMIT-injection re-serializes (and may copy) the AST. `parse_and_validate`
-    # already serialized this tree once for `normalized_sql`, so an overflow
-    # here is a razor-thin edge (the +1 LIMIT node tipping a tree that barely
-    # cleared the parser). Audit it as a parse-class reject anyway so the
-    # "every code path writes exactly one audit row" invariant holds with no
-    # `RecursionError` escaping to the agent as an unaudited 500.
+    # What runs is sqlglot's rewriting of the query, so that is checked too.
     try:
-        wrapped_sql = inject_limit(parsed.ast, effective_limit + 1).sql(
-            dialect="postgres"
+        wrapped_sql = render_checked(
+            parsed.ast,
+            effective_limit + 1,
+            allowed_tables=allowed,
+            ban_select_star=ban_select_star,
         )
-    except RecursionError:
-        msg = "SQL nesting is too deep to serialize"
-        _audit_safely(
+    except QueryRejectedError as exc:
+        return _reject(
+            exc,
             user=user,
-            profile=profile.name,
+            profile=profile,
             token_id=token_id,
-            decision=MCPQueryLog.DECISION_REJECTED,
-            rejection_reason=OutcomeReason.PARSE_ERROR,
             raw_sql=raw_sql,
             normalized_sql=parsed.normalized_sql,
             started_at=started_at,
             client_ip=client_ip,
             client_redirect=client_redirect,
-            error=msg,
-        )
-        return QueryResult(
-            rejection_reason=OutcomeReason.PARSE_ERROR,
-            hint=HINTS.get(OutcomeReason.PARSE_ERROR, ""),
-            error=msg,
         )
 
     # Defense-in-depth alias assertion: the router pins audit writes back to
@@ -219,7 +209,8 @@ def run_query(  # noqa: PLR0913, PLR0915 — linear audited pipeline by design
         if session_ctx is not None:
             validate_session_context(session_ctx)
     except Exception as exc:  # noqa: BLE001 — consumer hook; audit then structure
-        return _hook_failure(
+        error = f"SESSION_CONTEXT hook failure: {exc}"
+        return _refuse_misconfigured(
             user=user,
             profile=profile,
             token_id=token_id,
@@ -229,7 +220,8 @@ def run_query(  # noqa: PLR0913, PLR0915 — linear audited pipeline by design
             started_at=started_at,
             client_ip=client_ip,
             client_redirect=client_redirect,
-            exc=exc,
+            error=error,
+            agent_error=error,
         )
     t0 = perf_counter_ns()
     try:
@@ -238,12 +230,37 @@ def run_query(  # noqa: PLR0913, PLR0915 — linear audited pipeline by design
             connections[db_alias].cursor() as cur,
         ):
             enter_readonly_session(cur, role=profile.role, session_context=session_ctx)
+            _verify_column_rights(cur, profile)
             cur.execute(wrapped_sql)
             raw_rows = cur.fetchall()
             columns = [c.name for c in cur.description] if cur.description else []
+    except GrantsReconcileError as exc:
+        return _refuse_misconfigured(
+            user=user,
+            profile=profile,
+            token_id=token_id,
+            raw_sql=raw_sql,
+            normalized_sql=parsed.normalized_sql,
+            wrapped_sql=wrapped_sql,
+            started_at=started_at,
+            client_ip=client_ip,
+            client_redirect=client_redirect,
+            error=str(exc),
+            # The detail may name a hidden field: not for the agent.
+            agent_error=(
+                "No query was run: the database does not yet enforce the column "
+                "limits declared for this server's tables."
+            ),
+        )
     except DatabaseError as exc:
         duration_ms = (perf_counter_ns() - t0) // 1_000_000
         reason = _classify_db_error(exc)
+        # The first line names what was denied: a table, or say a function.
+        denied = str(exc).partition("\n")[0]
+        column_denied = pgcode(exc) == PG_INSUFFICIENT_PRIVILEGE_SQLSTATE and any(
+            re.search(rf"\b{re.escape(t)}\b", denied)
+            for t in restricted_tables(profile)
+        )
         _audit_safely(
             user=user,
             profile=profile.name,
@@ -261,7 +278,7 @@ def run_query(  # noqa: PLR0913, PLR0915 — linear audited pipeline by design
         )
         return QueryResult(
             rejection_reason=reason,
-            hint=HINTS.get(reason, ""),
+            hint=HINTS["column_rights" if column_denied else reason],
             duration_ms=duration_ms,
             error=str(exc),
         )
@@ -308,6 +325,39 @@ def run_query(  # noqa: PLR0913, PLR0915 — linear audited pipeline by design
     )
 
 
+def _reject(  # noqa: PLR0913
+    exc: QueryRejectedError,
+    *,
+    user: "AbstractBaseUser",
+    profile: Profile,
+    token_id: str,
+    raw_sql: str,
+    normalized_sql: str = "",
+    started_at: "datetime.datetime",
+    client_ip: str | None,
+    client_redirect: str,
+) -> QueryResult:
+    """Audit + structure a query the parser refused."""
+    _audit_safely(
+        user=user,
+        profile=profile.name,
+        token_id=token_id,
+        decision=MCPQueryLog.DECISION_REJECTED,
+        rejection_reason=exc.reason,
+        raw_sql=raw_sql,
+        normalized_sql=normalized_sql,
+        started_at=started_at,
+        client_ip=client_ip,
+        client_redirect=client_redirect,
+        error=exc.detail,
+    )
+    return QueryResult(
+        rejection_reason=exc.reason,
+        hint=HINTS.get(exc.reason, ""),
+        error=exc.detail,
+    )
+
+
 def audit_tool_call(  # noqa: PLR0913
     *,
     user: "AbstractBaseUser",
@@ -342,7 +392,25 @@ def audit_tool_call(  # noqa: PLR0913
     )
 
 
-def _hook_failure(  # noqa: PLR0913
+def _verify_column_rights(cur: "CursorWrapper", profile: Profile) -> None:
+    """Fail closed: raise if the role can read more of a restricted table than
+    declared, as when the grants were not applied after a settings change.
+
+    Checks every restricted table of the profile: a function, a view or an
+    operator can read a table the query does not name."""
+    if not profile.column_rules:
+        return
+    too_open = tables_open_beyond(cur, profile.role, readable_columns(profile))
+    if too_open:
+        msg = (
+            f"Role {profile.role} can read more columns than declared on "
+            f"{', '.join(sorted(too_open.values()))}. Run "
+            "`mcp_sql_grants --apply`."
+        )
+        raise GrantsReconcileError(msg)
+
+
+def _refuse_misconfigured(  # noqa: PLR0913
     *,
     user: "AbstractBaseUser",
     profile: Profile,
@@ -353,22 +421,22 @@ def _hook_failure(  # noqa: PLR0913
     started_at: "datetime.datetime",
     client_ip: str | None,
     client_redirect: str,
-    exc: Exception,
+    error: str,
+    agent_error: str,
 ) -> QueryResult:
-    """Audit + structure a SESSION_CONTEXT-hook failure.
+    """Audit + structure a refusal caused by operator misconfiguration.
 
-    Covers a hook that raises, returns a non-Mapping, or returns a GUC name
-    outside the `mcp_sql.*` namespace (all surfaced by the eager
-    `validate_session_context` call in `run_query`, before any DB work).
-    The hook is consumer code resolved from a settings dotted path, so this
-    is operator misconfiguration: one audit row + Sentry ERROR, then a
+    Two callers. A SESSION_CONTEXT hook that raises, returns a non-Mapping, or
+    returns a GUC name outside the `mcp_sql.*` namespace (all surfaced by the
+    eager `validate_session_context` call in `run_query`, before any DB work).
+    And `_verify_column_rights`. One audit row + Sentry ERROR, then a
     structured `QueryResult` (closed `MISCONFIGURED` reason) instead of the
     raw exception escaping to the MCP transport unaudited. Unlike the
     pre-parse alias misconfig, parsing and LIMIT-wrapping have already
     succeeded here, so the row carries `normalized_sql` / `wrapped_sql` for
-    triage against the consumer's hook code.
+    triage. `error` goes to the log and the audit row, `agent_error` to the
+    agent.
     """
-    error = f"SESSION_CONTEXT hook failure: {exc}"
     logger.error("MCP executor misconfigured: %s", error)
     _audit_safely(
         user=user,
@@ -387,7 +455,7 @@ def _hook_failure(  # noqa: PLR0913
     return QueryResult(
         rejection_reason=OutcomeReason.MISCONFIGURED,
         hint=HINTS.get(OutcomeReason.MISCONFIGURED, ""),
-        error=error,
+        error=agent_error,
     )
 
 

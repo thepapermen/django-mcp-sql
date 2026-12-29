@@ -107,7 +107,8 @@ class ToolName(StrEnum):
     DESCRIBE_TABLE = "describe_table"
 
 
-# `truncated` is not an outcome — kept under the same map for one-stop lookup.
+# `truncated` and `column_rights` are not outcomes — kept under the same map for
+# one-stop lookup.
 HINTS: dict[str, str] = {
     OutcomeReason.PARSE_ERROR: (
         "SQL did not parse. Submit a single Postgres-dialect SELECT statement."
@@ -155,6 +156,14 @@ HINTS: dict[str, str] = {
         "The MCP read-only surface is misconfigured server-side. This is an "
         "operator issue, not a query issue. Notify the operators; retrying "
         "will not help until they fix it."
+    ),
+    # Refines EXECUTION_ERROR on a restricted table. Must name no column.
+    "column_rights": (
+        "Postgres denied access: only some columns of this table are readable. "
+        "Select just the columns `describe_table` lists; whole-row references "
+        "(t, t.*) need every column and are always refused. If every column you "
+        "used is listed there, the server's grants are out of date: tell its "
+        "operators, retrying will not help."
     ),
     "truncated": (
         "Result truncated. Prefer aggregation (COUNT/GROUP BY/MAX/MIN) over "
