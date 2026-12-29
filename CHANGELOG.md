@@ -26,6 +26,31 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   whose client sent a `resource` parameter (RFC 8707) is accepted only at that
   URL, so behind a TLS proxy Django must see the public scheme and host (e.g.
   via `SECURE_PROXY_SSL_HEADER`), or such tokens get a 401.
+- **Breaking: refresh tokens are off by default.** They used to be issued and
+  accepted with no age limit, although the docs said they were disabled. Now
+  none are issued and all existing ones are refused, so users consent once per
+  `ACCESS_TOKEN_EXPIRE_SECONDS` (6 h).
+- **The curated `mcp-sql` client now shows the consent page** (migration
+  `0014`), like every other client.
+
+### Added
+
+- `MCP_SQL["REFRESH_TOKEN_MAX_AGE_SECONDS"]` (default 0 = off) turns refresh
+  tokens on with a hard cap counted from the consent. It requires
+  `OAUTH2_PROVIDER["REFRESH_TOKEN_REUSE_PROTECTION"] = True`. Migration `0013`
+  adds the table that records each consent. See `docs/oauth.md` → "Refresh
+  tokens (opt-in)".
+
+### Fixed
+
+- `approval_prompt=auto` no longer skips the consent page, nor does
+  `OAUTH2_PROVIDER["REQUEST_APPROVAL_PROMPT"] = "auto"`.
+- `/mcp/sql/` and tool surfaces accept a token only in the `Authorization`
+  header. They also took it from the URL (`?access_token=…`), where it ends up
+  in access logs.
+- Logout also deletes the user's refresh tokens and pending authorization
+  codes, and a sign-in or refresh in progress at that moment no longer leaves a
+  working token behind.
 
 ## 0.1.0b6 - 2026-11-09
 

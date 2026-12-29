@@ -43,6 +43,8 @@ from mcp_sql.tests.conftest import SURFACE_RESOURCE_NAME
 from mcp_sql.tests.conftest import SURFACE_SCOPE
 from mcp_sql.tests.conftest import configure_surface
 from mcp_sql.tests.conftest import surface_entry
+from mcp_sql.tests.oauth_flow import approve
+from mcp_sql.tests.oauth_flow import redirect_query
 from mcp_sql.tests.testapp.models import Widget
 from mcp_sql.tests.testapp.surface_tools import INTERNAL_FAILURE_DETAIL
 from mcp_sql.validation import validate_mcp_sql_settings
@@ -392,17 +394,15 @@ class TestSaveAuthorizationCodeBackstop:
 class TestAuthorizeGate:
     """`/o/authorize/` gates on the REQUESTED scope: a surface's scope needs
     the surface's permission, `mcp:sql` (or no scope: DOT's default) needs a
-    profile. The curated `mcp-sql` row skips consent in these fixtures, so a
-    passing gate issues a code straight away."""
+    profile."""
 
     def test_surface_user_gets_surface_code_and_token(
         self, client, tool_surface, surface_user, mcp_app, mcp_mfa_on
     ):
         verifier, challenge = _pkce_pair()
         client.force_login(surface_user)
-        response = client.get(_authorize_url(challenge))
-        assert response.status_code == HTTPStatus.FOUND, response.content
-        query = parse_qs(urlparse(response["Location"]).query)
+        response = approve(client, challenge, SURFACE_SCOPE)
+        query = redirect_query(response)
         assert "code" in query, response["Location"]
 
         token = client.post(
@@ -444,9 +444,8 @@ class TestAuthorizeGate:
         """The surface's group is the grant; `surface_user` is not staff."""
         assert not surface_user.is_staff
         client.force_login(surface_user)
-        response = client.get(_authorize_url(_pkce_pair()[1]))
-        assert response.status_code == HTTPStatus.FOUND
-        assert "code" in parse_qs(urlparse(response["Location"]).query)
+        response = approve(client, _pkce_pair()[1], SURFACE_SCOPE)
+        assert "code" in redirect_query(response)
 
     def test_inactive_account_denied_by_the_gate(self, tool_surface, surface_user):
         from django.core.exceptions import PermissionDenied
@@ -488,8 +487,6 @@ class TestAuthorizeGate:
     def test_consent_page_names_the_surface(
         self, client, tool_surface, surface_user, mcp_app, mcp_mfa_on
     ):
-        mcp_app.skip_authorization = False
-        mcp_app.save()
         client.force_login(surface_user)
         response = client.get(_authorize_url(_pkce_pair()[1]))
         assert response.status_code == HTTPStatus.OK
@@ -499,8 +496,6 @@ class TestAuthorizeGate:
         self, client, tool_surface, surface_user, mcp_app, mcp_mfa_on
     ):
         """A consent form re-posted with another scope is gated on THAT."""
-        mcp_app.skip_authorization = False
-        mcp_app.save()
         client.force_login(surface_user)
         url = _authorize_url(_pkce_pair()[1])
         initial = client.get(url).context["form"].initial
@@ -518,9 +513,7 @@ class TestAuthorizeGate:
             staticmethod(lambda user, scopes=None: None),
         )
         client.force_login(mcp_user)
-        response = client.get(_authorize_url(_pkce_pair()[1]))
-        assert response.status_code == HTTPStatus.FOUND
-        query = parse_qs(urlparse(response["Location"]).query)
+        query = redirect_query(approve(client, _pkce_pair()[1], SURFACE_SCOPE))
         assert "code" not in query
         assert query["error"] == ["access_denied"]
 

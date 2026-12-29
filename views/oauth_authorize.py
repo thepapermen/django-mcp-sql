@@ -83,6 +83,14 @@ class MCPAuthorizationView(AuthorizationView):
         return super().render_to_response(context, **response_kwargs)
 
     def dispatch(self, request, *args, **kwargs):
+        # Always show the consent page. DOT skips it when `approval_prompt` is
+        # "auto" (this query parameter, or the consumer's
+        # `REQUEST_APPROVAL_PROMPT`) and the user holds an unexpired token for
+        # the same client and scope, so following a crafted link was enough to
+        # hand that client a new code.
+        query = request.GET.copy()
+        query["approval_prompt"] = "force"  # replaces every repeated value
+        request.GET = query
         if request.user.is_authenticated:
             self._surface = self._enforce_gate(request.user, _requested_scopes(request))
         # If the user is NOT authenticated, super().dispatch lets

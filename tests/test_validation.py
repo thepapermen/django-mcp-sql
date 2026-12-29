@@ -13,6 +13,7 @@ import sys
 import pytest
 from django.core.exceptions import ImproperlyConfigured
 from mcp_sql.apps import McpSqlConfig
+from mcp_sql.tests.settings import MCP_SQL as BASE_MCP_SQL
 from mcp_sql.validation import validate_mcp_sql_settings
 
 VALID = {
@@ -271,3 +272,33 @@ class TestTokenStorage:
     def test_true_accepted(self, settings):
         settings.OAUTH2_PROVIDER = {**settings.OAUTH2_PROVIDER, self.SETTING: True}
         McpSqlConfig.validate_settings()
+
+
+_REFRESH_ON = {**BASE_MCP_SQL, "REFRESH_TOKEN_MAX_AGE_SECONDS": 3600}
+
+
+class TestRefreshTokens:
+    @pytest.mark.parametrize(
+        "value", [-1, True, False, "3600", 3600.0, None, 10 * 365 * 24 * 3600 + 1]
+    )
+    def test_invalid_cap_refused(self, value):
+        with pytest.raises(ImproperlyConfigured):
+            validate_mcp_sql_settings(
+                {**BASE_MCP_SQL, "REFRESH_TOKEN_MAX_AGE_SECONDS": value}
+            )
+
+    @pytest.mark.parametrize("value", [None, False, 1, "true"])
+    def test_on_needs_reuse_protection(self, settings, value):
+        provider = {**settings.OAUTH2_PROVIDER, "REFRESH_TOKEN_REUSE_PROTECTION": value}
+        settings.OAUTH2_PROVIDER = provider
+        with pytest.raises(ImproperlyConfigured, match="REUSE_PROTECTION"):
+            validate_mcp_sql_settings(_REFRESH_ON)
+        validate_mcp_sql_settings(BASE_MCP_SQL)  # off needs nothing
+
+    def test_on_needs_no_grace_period(self, settings):
+        provider = {**settings.OAUTH2_PROVIDER, "REFRESH_TOKEN_REUSE_PROTECTION": True}
+        settings.OAUTH2_PROVIDER = {**provider, "REFRESH_TOKEN_GRACE_PERIOD_SECONDS": 5}
+        with pytest.raises(ImproperlyConfigured, match="GRACE_PERIOD"):
+            validate_mcp_sql_settings(_REFRESH_ON)
+        settings.OAUTH2_PROVIDER = provider
+        validate_mcp_sql_settings(_REFRESH_ON)

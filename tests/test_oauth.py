@@ -228,9 +228,8 @@ class TestOAuthTokenEndpointHappyPath:
         assert body["token_type"] == "Bearer"
         assert body["scope"] == "mcp:sql"
         assert "access_token" in body
-        # `REFRESH_TOKEN_EXPIRE_SECONDS=0` does NOT prevent DOT from issuing
-        # a usable refresh token: DOT reads 0 as "no age expiry".
-        assert "refresh_token" in body
+        # Off by default (tests/test_refresh_tokens.py).
+        assert "refresh_token" not in body
 
         # Verify the DB row matches what the response describes — defends
         # against a DOT regression that mis-binds the token's user/app/scope.
@@ -350,17 +349,14 @@ class TestOAuthTokenEndpointHappyPath:
 class TestTokenStorage:
     """After a real sign-in the token tables hold nothing usable as a token."""
 
-    def test_no_usable_token_in_the_database_after_sign_in(
-        self, client, mcp_user, mcp_app, mcp_mfa_on, mcp_active_session
+    def test_no_usable_token_in_the_database_after_sign_in(  # noqa: PLR0913 — fixtures
+        self, client, mcp_user, mcp_app, mcp_mfa_on, mcp_active_session, settings
     ):
-        import base64
         import hashlib
-        import secrets as _secrets
-        from urllib.parse import parse_qs
-        from urllib.parse import urlparse
 
         from django.db import connection
         from mcp_sql.auth import MCPOAuth2Authentication
+        from mcp_sql.tests.oauth_flow import sign_in
         from oauth2_provider.models import AccessToken
         from oauth2_provider.models import RefreshToken
         from rest_framework.test import APIRequestFactory
@@ -372,38 +368,12 @@ class TestTokenStorage:
                 )
             )
 
-        verifier = _secrets.token_urlsafe(64)
-        challenge = (
-            base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
-            .rstrip(b"=")
-            .decode("ascii")
-        )
-        redirect_uri = "http://127.0.0.1:9999"
-        client.force_login(mcp_user)
-        response = client.get(
-            reverse("authorize"),
-            {
-                "client_id": "mcp-sql",
-                "response_type": "code",
-                "redirect_uri": redirect_uri,
-                "code_challenge": challenge,
-                "code_challenge_method": "S256",
-            },
-        )
-        assert response.status_code == HTTPStatus.FOUND, response.content
-        code = parse_qs(urlparse(response["Location"]).query)["code"][0]
-        response = client.post(
-            reverse("token"),
-            data={
-                "grant_type": "authorization_code",
-                "code": code,
-                "redirect_uri": redirect_uri,
-                "client_id": "mcp-sql",
-                "code_verifier": verifier,
-            },
-        )
-        assert response.status_code == HTTPStatus.OK, response.content
-        issued = response.json()
+        settings.OAUTH2_PROVIDER = {
+            **settings.OAUTH2_PROVIDER,
+            "REFRESH_TOKEN_REUSE_PROTECTION": True,
+        }
+        settings.MCP_SQL = {**settings.MCP_SQL, "REFRESH_TOKEN_MAX_AGE_SECONDS": 3600}
+        issued = sign_in(client, mcp_user)
 
         # The issued token works, so the checks below are about a live token.
         assert authenticate(issued["access_token"]) is not None
@@ -424,6 +394,59 @@ class TestTokenStorage:
             assert raw not in dump
             # The stored hash is not itself accepted as a token.
             assert authenticate(row.token_checksum) is None
+
+
+@pytest.mark.django_db
+class TestConsentAlwaysShown:
+    """A signed-in user following an `/o/authorize/` link gets the consent
+    page, never a code, also while holding an unexpired token (DOT skips the
+    page then, on `approval_prompt=auto`)."""
+
+    @pytest.mark.parametrize(
+        "query",
+        ["", "&approval_prompt=auto", "&approval_prompt=force&approval_prompt=auto"],
+    )
+    @pytest.mark.parametrize("dot_default", ["force", "auto"])
+    def test_with_a_live_token(  # noqa: PLR0913 — fixtures
+        self,
+        client,
+        mcp_user,
+        mcp_access_token,
+        mcp_mfa_on,
+        settings,
+        query,
+        dot_default,
+    ):
+        from urllib.parse import urlencode
+
+        from mcp_sql.tests.oauth_flow import authorize_params
+        from mcp_sql.tests.oauth_flow import pkce_pair
+        from oauth2_provider.models import Grant
+
+        settings.OAUTH2_PROVIDER = {
+            **settings.OAUTH2_PROVIDER,
+            "REQUEST_APPROVAL_PROMPT": dot_default,
+        }
+        client.force_login(mcp_user)
+        params = urlencode(authorize_params(pkce_pair()[1]))
+        response = client.get(f"{reverse('authorize')}?{params}{query}")
+        assert response.status_code == HTTPStatus.OK
+        assert "allow" in response.content.decode()
+        assert not Grant.objects.exists()
+
+    def test_migration_turns_it_on_for_the_curated_client(self, mcp_app):
+        from importlib import import_module
+
+        from django.apps import apps
+
+        migration = import_module(
+            "mcp_sql.migrations.0014_curated_application_requires_consent"
+        )
+        mcp_app.skip_authorization = True
+        mcp_app.save()
+        migration.require_consent(apps, None)
+        mcp_app.refresh_from_db()
+        assert mcp_app.skip_authorization is False
 
 
 @pytest.mark.django_db

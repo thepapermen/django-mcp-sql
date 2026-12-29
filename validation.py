@@ -117,6 +117,7 @@ class McpSqlSettings(TypedDict):
     RESOURCE_NAME: NotRequired[str]
     MFA_CHECKER: NotRequired[str]
     SESSION_MODEL: NotRequired[str]
+    REFRESH_TOKEN_MAX_AGE_SECONDS: NotRequired[int]
     APPLICATION_NAME: NotRequired[str]
     APPLICATION_NAME_PREFIX: NotRequired[str]
     SCOPE: NotRequired[str]
@@ -551,6 +552,55 @@ def _validate_token_storage() -> None:
         raise ImproperlyConfigured(msg)
 
 
+# Upper bound for REFRESH_TOKEN_MAX_AGE_SECONDS: ten years. Far beyond any
+# real use; a huge value would overflow `timedelta` at every token exchange.
+_REFRESH_TOKEN_MAX_AGE_LIMIT = 10 * 365 * 24 * 3600
+
+
+def _validate_refresh_tokens(cap: Any) -> None:
+    """`REFRESH_TOKEN_MAX_AGE_SECONDS` itself, and what a positive one needs
+    from DOT.
+
+    - `REFRESH_TOKEN_REUSE_PROTECTION` must be True. Every refresh rotates,
+      but rotation alone only spends the presented token: whoever uses a
+      stolen one first would keep a working chain until the cap. With it, a
+      second use of a token revokes the whole chain (required for public
+      clients by OAuth 2.1 §4.3.1 and RFC 9700 §4.14.2).
+    - `REFRESH_TOKEN_GRACE_PERIOD_SECONDS` must be 0. A grace period answers
+      a second use with the tokens already issued, which hashed storage no
+      longer has: DOT fails with a 500.
+
+    `cap` is the raw value: pydantic's lax mode takes "3600" and True.
+    """
+    if type(cap) is not int or not 0 <= cap <= _REFRESH_TOKEN_MAX_AGE_LIMIT:
+        msg = (
+            "MCP_SQL.REFRESH_TOKEN_MAX_AGE_SECONDS must be an int from 0 (refresh "
+            f"tokens off) to {_REFRESH_TOKEN_MAX_AGE_LIMIT} (10 years); got {cap!r}"
+        )
+        raise ImproperlyConfigured(msg)
+    if cap == 0:
+        return
+
+    from oauth2_provider.settings import oauth2_settings  # lazy: see above
+
+    if oauth2_settings.REFRESH_TOKEN_REUSE_PROTECTION is not True:
+        msg = (
+            "MCP_SQL.REFRESH_TOKEN_MAX_AGE_SECONDS turns refresh tokens on, which "
+            "requires OAUTH2_PROVIDER['REFRESH_TOKEN_REUSE_PROTECTION'] = True "
+            f"(got {oauth2_settings.REFRESH_TOKEN_REUSE_PROTECTION!r}): without it "
+            "whoever uses a stolen refresh token first keeps a working chain."
+        )
+        raise ImproperlyConfigured(msg)
+    if oauth2_settings.REFRESH_TOKEN_GRACE_PERIOD_SECONDS != 0:
+        msg = (
+            "MCP_SQL.REFRESH_TOKEN_MAX_AGE_SECONDS turns refresh tokens on, which "
+            "requires OAUTH2_PROVIDER['REFRESH_TOKEN_GRACE_PERIOD_SECONDS'] = 0 "
+            f"(got {oauth2_settings.REFRESH_TOKEN_GRACE_PERIOD_SECONDS!r}): a grace "
+            "period needs readable tokens, and tokens are stored as hashes."
+        )
+        raise ImproperlyConfigured(msg)
+
+
 def validate_mcp_sql_settings(cfg: Mapping[str, Any]) -> None:
     """Validate the `MCP_SQL` settings dict on startup.
 
@@ -561,7 +611,8 @@ def validate_mcp_sql_settings(cfg: Mapping[str, Any]) -> None:
     - Each profile in `PROFILES` has non-empty unique ROLE /
       PERMISSION_CODENAME / GROUP_NAME and `app_label.ModelName`-shaped
       `ALLOWED_MODELS`; model resolution is deferred to runtime.
-    - `OAUTH2_PROVIDER` must have DOT store tokens as hashes only.
+    - `OAUTH2_PROVIDER` must have DOT store tokens as hashes only, and
+      detect refresh-token reuse when refresh tokens are on.
 
     Raises `ImproperlyConfigured` on any violation so Django startup
     halts with a single, focused error rather than a cascade of
@@ -604,3 +655,4 @@ def validate_mcp_sql_settings(cfg: Mapping[str, Any]) -> None:
     _validate_cloud_clients(cfg.get("CLOUD_CLIENTS", []))
     _validate_tool_surfaces(cfg)
     _validate_token_storage()
+    _validate_refresh_tokens(cfg.get("REFRESH_TOKEN_MAX_AGE_SECONDS", 0))

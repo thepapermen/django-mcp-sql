@@ -89,9 +89,7 @@ class TestDynamicClientRegistrationHappyPath:
         # with a fully-formed authorize link and capture the auth code
         # at the (loopback) `redirect_uri` they registered. The consent
         # screen forces a CSRF-protected POST that a phished GET cannot
-        # complete. The curated migration-0005 `mcp-sql` Application
-        # keeps `skip_authorization=True` because it is operator-
-        # provisioned; see the test below for that invariant.
+        # complete.
         assert app.skip_authorization is False
         assert "http://127.0.0.1:3456/callback" in app.redirect_uris
         # Public client — the registered "secret" is an opaque hash of an
@@ -100,22 +98,6 @@ class TestDynamicClientRegistrationHappyPath:
         # response carries no `client_secret` per RFC 7591 §3.2.1 — pinned
         # in `test_returns_201_and_rfc7591_shape`.
         assert "client_secret" not in body
-
-    def test_curated_mcp_sql_application_still_skips_consent(self, mcp_app):
-        """Pin the asymmetry: only DCR-minted clients require consent.
-
-        Migration 0005's `mcp-sql` Application is operator-provisioned (its
-        redirect_uri is hardcoded in the migration, no attacker can mint a
-        rogue copy through `/o/register`). Showing a consent screen on the
-        operator-installed client would be friction without security. Pinning
-        the asymmetry here so a future "let's make this consistent" refactor
-        does not silently break the operator install path.
-
-        Uses the `mcp_app` fixture (defined in conftest.py) because
-        `make test` runs with `--nomigrations` and the actual migration
-        does not execute — the fixture mirrors the migration's intent.
-        """
-        assert mcp_app.skip_authorization is True
 
     def test_omitted_client_name_gets_placeholder(self, client):
         response = _post(client, {"redirect_uris": ["http://127.0.0.1:9999"]})
@@ -228,7 +210,7 @@ class TestDynamicClientRegistrationValidation:
             },
         )
         assert response.status_code == HTTPStatus.CREATED, response.content
-        # Honest response: only authorization_code is what we registered.
+        # Refresh tokens are off, so only authorization_code is registered.
         assert response.json()["grant_types"] == ["authorization_code"]
 
     def test_unsupported_token_endpoint_auth_method_rejected(self, client):

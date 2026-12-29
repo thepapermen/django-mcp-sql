@@ -661,18 +661,49 @@ class TestOAuthTokenIsolationFromGlobalDRF:
 class TestAuthorizationHeaderRequired:
     """`bearer_methods_supported: ["header"]` in the RFC 9728 discovery
     document declares that the protected resource accepts bearer tokens
-    only via the `Authorization` header (RFC 6750 §2.1).
-
-    Pinning RFC 6750 §2.2 (form-body) and §2.3 (query) rejection at the
-    *behavior* layer would require monkeypatching DOT to look for the
-    token in body/query — DOT 3.2.0 simply doesn't have those code paths,
-    so a black-box test sending the token in body/query is indistinguishable
-    from sending no token at all, and provides no signal. We rely on DOT's
-    documented behavior here (`oauth2_provider.contrib.rest_framework.
-    OAuth2Authentication.authenticate` reads from the Authorization header
-    only); these tests pin the *presence* requirement, which is what we
-    actually own.
+    only via the `Authorization` header (RFC 6750 §2.1). DOT alone would also
+    take an `access_token` parameter (§2.2, §2.3).
     """
+
+    @pytest.mark.parametrize("url_name", ["sql", "surface"])
+    @pytest.mark.parametrize("header", [None, "", "Basic abc", "Bearer wrong"])
+    @pytest.mark.parametrize("where", ["query", "form"])
+    def test_token_outside_the_header_is_refused(  # noqa: PLR0913 — fixtures
+        self, client, mcp_mfa_on, tool_surface, request, url_name, header, where
+    ):
+        if url_name == "sql":
+            url = reverse("mcp_sql_endpoint")
+            token = request.getfixturevalue("mcp_access_token").token
+            request.getfixturevalue("mcp_active_session")
+        else:
+            url = "/mcp/pricing/"
+            token = request.getfixturevalue("surface_access_token").token
+            request.getfixturevalue("surface_session")
+        message = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+        accept = {"HTTP_ACCEPT": "application/json, text/event-stream"}
+
+        # The same token in the header is accepted.
+        response = client.post(
+            url,
+            data=message,
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+            **accept,
+        )
+        assert response.status_code == HTTPStatus.OK, response.content
+
+        headers = {} if header is None else {"HTTP_AUTHORIZATION": header}
+        if where == "query":
+            response = client.post(
+                f"{url}?access_token={token}",
+                data=message,
+                content_type="application/json",
+                **headers,
+                **accept,
+            )
+        else:
+            response = client.post(url, {"access_token": token}, **headers, **accept)
+        assert response.status_code == HTTPStatus.UNAUTHORIZED
 
     def test_missing_authorization_header_returns_401(self, client):
         response = client.post(

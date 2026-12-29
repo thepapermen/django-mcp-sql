@@ -182,7 +182,7 @@ class MCPOAuth2Authentication(OAuth2Authentication):
         # denials — every row in it names a real user whose valid-shape
         # token failed a defense-in-depth gate.
         #
-        # `has_auth_header` distinguishes "actual bearer-probe attempt"
+        # The `Authorization` header distinguishes "actual bearer-probe attempt"
         # from "anonymous traffic just hitting the endpoint": only the
         # former increments the counter and trips the block, so probe
         # intent is what the noise floor reflects (not health checks,
@@ -202,23 +202,26 @@ class MCPOAuth2Authentication(OAuth2Authentication):
         # unblock. The IP is `REMOTE_ADDR` (the proxy-stripped client IP);
         # see `throttle`'s module docstring for the edge-proxy invariant
         # that keying decision rests on.
-        has_auth_header = bool(request.headers.get("authorization"))
+        #
+        # Without the header there is no credential, so stop here. DOT would
+        # go on to accept an `access_token` query parameter (RFC 6750 §2.3),
+        # and tokens in URLs end up in access logs, proxies and `Referer`
+        # headers; the MCP authorization spec forbids them.
+        if not request.headers.get("authorization"):
+            return None
         ip = request.META.get("REMOTE_ADDR") or "unknown"
         cfg = mcp_sql_config()
         threshold = cfg["BAD_TOKEN_IP_THRESHOLD"]
-        if has_auth_header and throttle.is_ip_blocked(
-            ip, scope="bad_token", threshold=threshold
-        ):
+        if throttle.is_ip_blocked(ip, scope="bad_token", threshold=threshold):
             return None
         result = super().authenticate(request)
         if result is None:
-            if has_auth_header:
-                throttle.record_attempt(
-                    ip,
-                    scope="bad_token",
-                    window=cfg["BAD_TOKEN_IP_WINDOW_SECONDS"],
-                    threshold=threshold,
-                )
+            throttle.record_attempt(
+                ip,
+                scope="bad_token",
+                window=cfg["BAD_TOKEN_IP_WINDOW_SECONDS"],
+                threshold=threshold,
+            )
             return None
         user, token = result
 
