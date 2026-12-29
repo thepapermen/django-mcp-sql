@@ -14,8 +14,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   `SELECT * FROM (…) AS mcp_sql_query LIMIT n`, no longer rewritten: valid ones
   that sqlglot refused, broke or changed now work. The audit row's
   `normalized_sql` is the query as written, without a final `;`. New requirement:
-  `protobuf>=7.34,<8`. See `docs/architecture.md` "The SQL parser" for the reasons
-  and the limits.
+  `protobuf>=7.34,<8`; Google, gRPC and OpenTelemetry libraries pinned to releases of
+  late 2025 may need an upgrade for it. See `docs/architecture.md` "The SQL parser"
+  for the reasons and the limits.
 - **Breaking: the whitelist matches the schema too.** `other.t` no longer passes
   for a declared `t`, which means `public.t`. If your tables are found in another
   schema through `search_path`, queries must not name that schema.
