@@ -35,11 +35,15 @@ EXPECTED_SESSION_GUCS: dict[str, str] = {
     "default_transaction_read_only": "on",
 }
 
-# `default_transaction_read_only` above only decides how LATER transactions
-# start; this makes the current one read-only. Not in `EXPECTED_SESSION_GUCS`,
-# which must equal the role-level settings in `sql/role_setup.sql`: this one
-# belongs to a transaction, not to a role.
-_READ_ONLY_TRANSACTION = "transaction_read_only"
+# Set in every transaction, but not role-level settings, so not in
+# `EXPECTED_SESSION_GUCS`, which must equal those in `sql/role_setup.sql`.
+# `default_transaction_read_only` only decides how LATER transactions start. With
+# `standard_conforming_strings` off, PostgreSQL would end a string literal
+# elsewhere than the parser did, and run part of it as SQL.
+_TRANSACTION_GUCS: dict[str, str] = {
+    "transaction_read_only": "on",
+    "standard_conforming_strings": "on",
+}
 
 # `SET LOCAL` does not accept parameter binding, so the GUC name/value above
 # are f-string-interpolated into SQL. Validate at import that every key and
@@ -108,7 +112,8 @@ def enter_readonly_session(
     # The role's rights alone do not stop a `SECURITY DEFINER` function, which
     # writes with its owner's. PostgreSQL refuses to turn this off again once
     # a query has started.
-    cursor.execute(f"SET LOCAL {_READ_ONLY_TRANSACTION} = 'on'")
+    for name, value in _TRANSACTION_GUCS.items():
+        cursor.execute(f"SET LOCAL {name} = '{value}'")
     if session_context:
         validate_session_context(session_context)
         for name, value in session_context.items():
@@ -120,7 +125,7 @@ def session_drift(cursor: SQLCursor, expected_role: str) -> dict[str, tuple[str,
 
     `expected_role` is the profile role the caller entered via
     `enter_readonly_session`. Empty dict means the session matches both that
-    role and `EXPECTED_SESSION_GUCS`, and that the transaction is read-only.
+    role and both sets of settings above.
     Use this in smoke / executor pre-flight to catch a connection that did not
     enter the session correctly.
     """
@@ -131,7 +136,7 @@ def session_drift(cursor: SQLCursor, expected_role: str) -> dict[str, tuple[str,
     actual_role = str(row[0])
     if actual_role != expected_role:
         drift["current_user"] = (expected_role, actual_role)
-    checked = {**EXPECTED_SESSION_GUCS, _READ_ONLY_TRANSACTION: "on"}
+    checked = {**EXPECTED_SESSION_GUCS, **_TRANSACTION_GUCS}
     for name, expected in checked.items():
         cursor.execute(f"SHOW {name}")
         row = cursor.fetchone()

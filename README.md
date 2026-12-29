@@ -181,7 +181,7 @@ The package depends on Postgres features that don't port: `SET LOCAL ROLE`
 into a NOLOGIN role, `statement_timeout` / `lock_timeout` /
 `idle_in_transaction_session_timeout` / `default_transaction_read_only`
 GUCs, PG-only error codes (`57014`, `42501`), `CREATE OR REPLACE VIEW`
-semantics, sqlglot's `dialect='postgres'`. There is no design path to
+semantics, PostgreSQL's own grammar (libpg_query). There is no design path to
 MySQL / SQLite without a parallel implementation — hence `django-mcp-sql`
 not `django-mcp-mysql` etc.
 
@@ -420,7 +420,7 @@ DRF:
   already pins one.
 - **Django 6.0 drops Python 3.11**; **Django 4.2 has no Python 3.13** — hence
   the ragged Python columns.
-- `django-oauth-toolkit`, `mcp`, `sqlglot`, `a2wsgi`, and `pydantic` are not
+- `django-oauth-toolkit`, `mcp`, `postgast`, `a2wsgi`, and `pydantic` are not
   Django-version-coupled within their declared ranges.
 
 ### Dropping into an existing app with an older pinned DRF

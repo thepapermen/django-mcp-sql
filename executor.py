@@ -22,6 +22,7 @@ from mcp_sql.conf import Profile
 from mcp_sql.conf import mcp_sql_config
 from mcp_sql.conf import mcp_sql_settings
 from mcp_sql.grants import GrantsReconcileError
+from mcp_sql.grants import declared_columns
 from mcp_sql.grants import declared_tables
 from mcp_sql.grants import readable_columns
 from mcp_sql.grants import restricted_tables
@@ -100,14 +101,12 @@ def run_query(  # noqa: PLR0911, PLR0913, PLR0915 — linear audited pipeline by
 
     cfg = mcp_sql_config()
     limits = cfg["LIMITS"]
-    ban_select_star = cfg["BAN_SELECT_STAR"]
-    allowed = set(declared_tables(profile).values())
-
     try:
         parsed = parse_and_validate(
             raw_sql,
-            allowed_tables=allowed,
-            ban_select_star=ban_select_star,
+            allowed_tables=set(declared_tables(profile).values()),
+            ban_select_star=cfg["BAN_SELECT_STAR"],
+            table_columns=declared_columns(profile),
         )
     except QueryRejectedError as exc:
         return _reject(
@@ -150,14 +149,8 @@ def run_query(  # noqa: PLR0911, PLR0913, PLR0915 — linear audited pipeline by
             client_redirect=client_redirect,
         )
         return QueryResult(row_count=0, duration_ms=0)
-    # What runs is sqlglot's rewriting of the query, so that is checked too.
     try:
-        wrapped_sql = render_checked(
-            parsed.ast,
-            effective_limit + 1,
-            allowed_tables=allowed,
-            ban_select_star=ban_select_star,
-        )
+        wrapped_sql = render_checked(parsed, effective_limit + 1)
     except QueryRejectedError as exc:
         return _reject(
             exc,

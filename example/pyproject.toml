@@ -30,7 +30,7 @@ dependencies = [
 [tool.uv.sources]
 # Resolve `django-mcp-sql` to the sibling in-repo package as an editable
 # install, so code edits in the package reflect immediately without
-# reinstall. The runtime deps (django, DRF, DOT, mcp, a2wsgi, sqlglot,
+# reinstall. The runtime deps (django, DRF, DOT, mcp, a2wsgi, postgast,
 # pydantic) are declared by the package's pyproject.toml and resolved
 # transitively — no need to duplicate them here.
 # Resolve `django-mcp-sql` to the package at the repo root (this example is

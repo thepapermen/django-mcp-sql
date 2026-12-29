@@ -49,6 +49,7 @@ from mcp_sql.executor import _cap_rows
 from mcp_sql.executor import _classify_db_error
 from mcp_sql.executor import run_query
 from mcp_sql.models import MCPQueryLog
+from mcp_sql.parser import QueryRejectedError
 from mcp_sql.schemas import OutcomeReason
 from mcp_sql.tests.factories import UserFactory
 
@@ -316,21 +317,12 @@ class TestExecutorParserRejectAudit:
         assert result.rejection_reason == OutcomeReason.PARSE_ERROR.value
         assert result.error  # parser detail surfaces
 
-    def test_serialization_recursion_error_writes_rejected_audit(
-        self, settings, monkeypatch
-    ):
-        # A parseable-but-pathologically-deep AST can clear the parser yet
-        # overflow while it is written back with its LIMIT
-        # (`parser.render_checked`). It must still be audited as PARSE_ERROR,
-        # not escape as an unaudited 500. Triggering real recursion here is
-        # impractical (parse overflows first), so we mock `inject_limit` to
-        # raise directly.
+    def test_refusal_while_wrapping_writes_rejected_audit(self, settings, monkeypatch):
         user = UserFactory()
-
-        def boom(*args, **kwargs):
-            raise RecursionError
-
-        monkeypatch.setattr("mcp_sql.parser.inject_limit", boom)
+        refusal = QueryRejectedError(OutcomeReason.PARSE_ERROR, "cannot be wrapped")
+        monkeypatch.setattr(
+            "mcp_sql.executor.render_checked", MagicMock(side_effect=refusal)
+        )
 
         with patch("mcp_sql.executor.connections") as mock_conns:
             mock_conns.databases = {"default": {}, "mcp_readonly": {}}

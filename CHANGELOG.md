@@ -5,6 +5,31 @@ All notable changes to `django-mcp-sql` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Changed
+
+- **The parser is now PostgreSQL's own grammar**, through `postgast` (which
+  bundles libpg_query), instead of sqlglot. Queries run as written, inside
+  `SELECT * FROM (…) AS mcp_sql_query LIMIT n`, no longer rewritten: valid ones
+  that sqlglot refused, broke or changed now work. The audit row's
+  `normalized_sql` is the query as written, without a final `;`. New requirement:
+  `protobuf>=7.34,<8`. See `docs/architecture.md` "The SQL parser" for the reasons
+  and the limits.
+- **Breaking: the whitelist matches the schema too.** `other.t` no longer passes
+  for a declared `t`, which means `public.t`. If your tables are found in another
+  schema through `search_path`, queries must not name that schema.
+- `FETCH FIRST n ROWS ONLY` is accepted, as another spelling of `LIMIT n`.
+
+### Fixed
+
+- **With `standard_conforming_strings` off on the server, database or role, a
+  crafted string literal ran as SQL past every parser check.** Each read
+  transaction now sets it to `on`. It is PostgreSQL's default; only installs that
+  turned it off were affected.
+- Refused now: `system_user` (the login, PostgreSQL 16+), every `crosstab<N>`, and
+  denied functions called as `x.name` where `x` has no such column.
+
 ## 0.2.0b1 - 2026-12-29
 
 ### Upgrading from 0.1.0b6

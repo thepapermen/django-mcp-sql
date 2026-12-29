@@ -1,35 +1,44 @@
-"""sqlglot AST validators for the MCP read-only SQL surface. Pure (no DB,
-no Django imports). See `docs/architecture.md` for design /
-"Watch out" / parser-check ordering rules."""
+"""The query gate: PostgreSQL's own grammar (libpg_query, through postgast) and
+the checks on its tree. No DB, no Django. See `docs/architecture.md`."""
 
-import string
+import contextlib
+import re
+from collections.abc import Collection
+from collections.abc import Iterable
+from collections.abc import Iterator
+from collections.abc import Mapping
+from collections.abc import MutableSequence
 from dataclasses import dataclass
+from dataclasses import field
+from importlib import import_module
+from typing import Any
+from typing import NoReturn
+from typing import TypeAlias
 
-import sqlglot
-import sqlglot.errors
+from google.protobuf.message import Message
 from mcp_sql.schemas import OutcomeReason
-from sqlglot import exp
+
+# Not `import`: mypy cannot read the stub that postgast 0.5.0 ships, and would stop
+# in every project that uses this package.
+postgast: Any = import_module("postgast")
+pb: Any = import_module("postgast.pg_query_pb2")
+
+# protobuf reads at most 100 nested messages, about 47 chained operators; this
+# lifts it, for the whole process. libpg_query checks the depth itself. Not a
+# public API; without it, deeper queries are refused.
+with contextlib.suppress(ImportError, AttributeError):
+    from google._upb import _message
+
+    _message.SetAllowOversizeProtos(True)  # noqa: FBT003
 
 DENIED_FUNCTIONS_EXACT: frozenset[str] = frozenset(
     {
         "copy",
         "current_setting",
         "set_config",
-        # `dblink(text, text)` — bare two-arg overload — opens a one-shot
-        # PG connection to an arbitrary remote host and ships SQL there.
-        # The `dblink_*` prefix below catches `dblink_open` /
-        # `dblink_connect` / `dblink_exec`, but the bare `dblink` is an
-        # exact-name function. If the extension is installed, an MCP token
-        # holder could exfiltrate through the DB host's network.
+        # Connects to another server.
         "dblink",
-        # `query_to_xml(text, ...)`, `table_to_xml(regclass, ...)`,
-        # `cursor_to_xml(...)` and their `_schema` / `_and_xmlschema`
-        # variants accept SQL as a text argument and EXECUTE it under
-        # `mcp_readonly_role`. The inner SQL never enters this parser, so
-        # every whitelist / SELECT_* / deny-list check is bypassed for the
-        # nested query. The outer query also returns one XML scalar, so
-        # per-row truncation is meaningless and per-cell byte cap is the
-        # only remaining brake. Reject at the wrapper layer.
+        # These run SQL text, or read tables, given as an argument.
         "query_to_xml",
         "query_to_xmlschema",
         "query_to_xml_and_xmlschema",
@@ -38,39 +47,24 @@ DENIED_FUNCTIONS_EXACT: frozenset[str] = frozenset(
         "table_to_xml_and_xmlschema",
         "cursor_to_xml",
         "cursor_to_xmlschema",
-        # The same for every table of a schema or database.
         "schema_to_xml",
         "schema_to_xmlschema",
         "schema_to_xml_and_xmlschema",
         "database_to_xml",
         "database_to_xmlschema",
         "database_to_xml_and_xmlschema",
-        # These run SQL text too. From `crosstab` on: `tablefunc` and `xml2`.
         "ts_stat",
         "ts_rewrite",
-        "crosstab",
-        "crosstab2",
-        "crosstab3",
-        "crosstab4",
         "connectby",
         "xpath_table",
-        # Server-state / identity leaks. PG returns version banners, role
-        # names, and network topology via these built-ins — useful for an
-        # attacker doing reconnaissance about what role the executor runs
-        # as (the post-`SET LOCAL ROLE` view is `mcp_readonly_role`, but
-        # `session_user` still leaks the underlying app login role) or
-        # what PG version / patchset is deployed (CVE targeting).
-        # None of these are needed by an LLM-driven business-table query.
-        # Both spellings are listed where sqlglot maps the user-facing
-        # form to a different canonical SQL name (e.g. `version()` parses
-        # as `exp.CurrentVersion` whose `sql_name()` is `CURRENT_VERSION`).
+        # Server version, logins, network.
         "version",
-        "current_version",
         "current_database",
         "current_schema",
         "current_schemas",
         "current_user",
         "session_user",
+        "system_user",
         "user",
         "current_role",
         "current_catalog",
@@ -81,39 +75,11 @@ DENIED_FUNCTIONS_EXACT: frozenset[str] = frozenset(
         "txid_current",
         "txid_current_snapshot",
         "row_security_active",
-        # Sequence introspection / mutation. `mcp_readonly_role` has no
-        # UPDATE grants so `setval` / `nextval` already 42501 at PG; the
-        # parser-layer reject yields a clearer audit reason and stops
-        # `currval`-style introspection too.
         "nextval",
         "setval",
         "currval",
     }
 )
-# Bare-keyword PG built-ins parse as `exp.Column(name=<keyword>, table=None)`
-# when written without parentheses (`SELECT current_user` not
-# `SELECT current_user()`). The function-deny-list walk doesn't see Column
-# nodes, so the bare form would otherwise leak right past it.
-DENIED_BARE_KEYWORDS: frozenset[str] = frozenset(
-    {
-        "current_user",
-        "session_user",
-        "user",
-        "current_role",
-        "current_catalog",
-        "current_schema",
-        "current_database",
-    }
-)
-# `pg_*` covers `pg_read_file`, `pg_ls_dir`, `pg_database_size`,
-# `pg_relation_size`, `pg_get_userbyid`, `pg_typeof`, … — many leak server
-# state or table metadata even when direct catalog reads are blocked at the
-# role-grant layer. `has_*` covers `has_table_privilege` /
-# `has_database_privilege` / … — those return per-(role, object) privilege
-# bits and are introspection tools, not query helpers. Both prefixes are
-# opt-out: there is no allowlist today, since an agent doing exploration of
-# whitelisted business tables does not need any of them. Revisit if a
-# legitimate use case appears.
 DENIED_FUNCTIONS_PREFIX: tuple[str, ...] = (
     "dblink_",
     "lo_",
@@ -121,21 +87,14 @@ DENIED_FUNCTIONS_PREFIX: tuple[str, ...] = (
     "has_",
     "crosstab_",
 )
-# Set-returning functions (SRFs). In a FROM clause these are caught by the
-# empty-name `exp.Table` guard in `_check_tables`; in the PROJECTION they are
-# not, and they fan one input row out to many — `generate_series` is the
-# unbounded DoS amplifier, the json/regexp expanders fan out by their input
-# size. sqlglot maps `generate_series`/`unnest` to TYPED nodes
-# (`exp.GenerateSeries` / `exp.UDTF`, matched structurally in
-# `_check_no_denied_functions`); every other PG SRF parses as `exp.Anonymous`
-# and is matched here by name. The LIMIT-injection + 5s `statement_timeout`
-# already bound these — rejecting them at the parser yields a clean
-# `DISALLOWED_CONSTRUCT` audit reason instead of a wasted backend slot, and an
-# LLM business-table query never legitimately needs row-expansion built-ins.
-# Not exhaustive of every PG SRF (extensions add more); the timeout/LIMIT
-# backstop covers anything unlisted. Revisit if a legitimate use case appears.
+# tablefunc's `crosstab`, `crosstab2`, ... and an operator's own `crosstab<N>`.
+_CROSSTAB = re.compile(r"crosstab[0-9]*")
+# Return many rows per input row. Not every such function: the timeout and the
+# row cap bound the rest.
 DENIED_SRF_FUNCTIONS: frozenset[str] = frozenset(
     {
+        "generate_series",
+        "unnest",
         "generate_subscripts",
         "regexp_split_to_table",
         "regexp_matches",
@@ -155,9 +114,8 @@ DENIED_SRF_FUNCTIONS: frozenset[str] = frozenset(
         "jsonb_populate_recordset",
     }
 )
-# Built-ins that return the whole row when written `alias.name`, which PostgreSQL
-# reads as `name(alias)`. Left out, as ordinary column names: `name`, and `min` /
-# `max` (PostgreSQL 18).
+# Return the whole row when written `alias.name`. Left out, as ordinary column
+# names: `name`, `min`, `max`.
 WHOLE_ROW_FUNCTIONS: frozenset[str] = frozenset(
     {
         "any_value",
@@ -178,19 +136,55 @@ WHOLE_ROW_FUNCTIONS: frozenset[str] = frozenset(
         "to_jsonb",
     }
 )
-_ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
-
+# Denied names, also ordinary column names, that `x.name` cannot call: they take
+# no argument, or more than one.
+NOT_CALLABLE_AS_FIELD: frozenset[str] = frozenset(
+    {
+        "version",
+        "current_database",
+        "current_schema",
+        "current_user",
+        "session_user",
+        "system_user",
+        "user",
+        "current_role",
+        "current_catalog",
+        "inet_server_addr",
+        "inet_server_port",
+        "inet_client_addr",
+        "inet_client_port",
+        "txid_current",
+        "txid_current_snapshot",
+        "set_config",
+        "setval",
+    }
+)
 SYSTEM_SCHEMAS: frozenset[str] = frozenset({"pg_catalog", "information_schema"})
+SYSTEM_COLUMNS: frozenset[str] = frozenset(
+    {"tableoid", "ctid", "xmin", "xmax", "cmin", "cmax"}
+)
+_POSITION_FIELDS: frozenset[str] = frozenset(
+    {
+        "location",
+        "stmt_location",
+        "stmt_len",
+        "list_start",
+        "list_end",
+        "rexpr_list_start",
+        "rexpr_list_end",
+        "name_location",
+    }
+)
+_WRAPPER = "SELECT * FROM (\n{}\n) AS mcp_sql_query LIMIT {}"
+
+Relation: TypeAlias = tuple[str, str]
+# The SELECTs around a node, innermost first: (SELECT, the ones around it).
+Scope: TypeAlias = tuple[Message, "Scope"] | None
+Columns: TypeAlias = Mapping[Relation, Collection[str]]
 
 
 class QueryRejectedError(Exception):
-    """Raised by `parse_and_validate` on any AST-layer reject.
-
-    `reason` is the closed `OutcomeReason` value that goes into
-    `MCPQueryLog.rejection_reason`. `detail` is the human message that
-    surfaces in the `hint` field returned to the agent and in the audit
-    row's `error` field for triage.
-    """
+    """`reason` goes to the audit row; `detail` to the agent and the audit row."""
 
     def __init__(self, reason: OutcomeReason, detail: str) -> None:
         super().__init__(detail)
@@ -200,10 +194,8 @@ class QueryRejectedError(Exception):
 
 @dataclass(frozen=True)
 class ParsedQuery:
-    """Immutable parser output. Frozen so executor never mutates the AST or
-    normalised SQL between parsing and audit-row write."""
-
-    ast: exp.Query
+    ast: Message
+    # The statement as written, without its `;`.
     normalized_sql: str
     referenced_tables: set[str]
 
@@ -211,595 +203,422 @@ class ParsedQuery:
 def parse_and_validate(
     raw_sql: str,
     *,
-    allowed_tables: set[str],
+    allowed_tables: Collection[str],
     ban_select_star: bool = True,
+    table_columns: Mapping[str, Collection[str]] | None = None,
 ) -> ParsedQuery:
-    """Parse `raw_sql` and run every AST-layer check.
+    """Parse `raw_sql` and run every check, or raise `QueryRejectedError`.
 
-    `allowed_tables` is the set of `db_table` names the agent may read,
-    pre-resolved by the caller (`mcp_sql.grants.declared_tables`).
-    Matching is case-insensitive on the table name only (schema is rejected
-    unconditionally when it's a system schema).
-    """
-    try:
-        parsed = sqlglot.parse(raw_sql, dialect="postgres")
-    except (sqlglot.errors.ParseError, sqlglot.errors.TokenError) as exc:
-        raise QueryRejectedError(OutcomeReason.PARSE_ERROR, str(exc)) from exc
-    except RecursionError as exc:
-        # sqlglot's parser is recursive descent; a deeply-nested SELECT
-        # (thousands of parens / subqueries, well within the auth-layer
-        # 64 KiB body cap) overflows Python's recursion limit. RecursionError
-        # is NOT a ParseError, so without this it escapes `run_query`'s
-        # `except QueryRejectedError`, surfaces as an unaudited 500, and
-        # tears down the per-request FastMCP lifespan mid-dispatch. Convert
-        # it to a normal PARSE_ERROR reject so every adversarial input still
-        # writes exactly one audit row. The handler does minimal work (a
-        # short constant message) so it stays within the stack headroom
-        # Python restores after the RecursionError.
-        msg = "SQL nesting is too deep to parse"
-        raise QueryRejectedError(OutcomeReason.PARSE_ERROR, msg) from exc
-    except Exception as exc:
-        # sqlglot raises plain IndexError / ValueError for some malformed input.
-        msg = "SQL cannot be parsed; use a simpler form"
-        raise QueryRejectedError(OutcomeReason.PARSE_ERROR, msg) from exc
-
-    # sqlglot emits `exp.Semicolon` nodes for trailing `;` and similar
-    # whitespace artefacts. Filtering on `is not None` alone would treat
-    # `SELECT 1;` as a two-statement payload and reject as MULTI_STATEMENT.
-    statements = [
-        p for p in parsed if p is not None and not isinstance(p, exp.Semicolon)
-    ]
+    `allowed_tables` holds Django `db_table` names, `table_columns` the columns of
+    each: with them, a column that has a denied function's name can be read."""
+    statements = _parse(raw_sql)
     if not statements:
-        msg = "Empty SQL input"
-        raise QueryRejectedError(OutcomeReason.PARSE_ERROR, msg)
+        _reject(OutcomeReason.PARSE_ERROR, "Empty SQL input")
     if len(statements) > 1:
-        msg = f"Got {len(statements)} statements; only one is allowed"
-        raise QueryRejectedError(OutcomeReason.MULTI_STATEMENT, msg)
-
-    ast = statements[0]
-
-    # Root must be a SELECT-shaped query (Select / Union / Intersect / Except).
-    # exp.Query is the sqlglot base class for these; INSERT/UPDATE/DELETE and
-    # Command-shaped statements (EXPLAIN, CALL, DO, SET, BEGIN, ...) are not.
-    if not isinstance(ast, exp.Query):
-        msg = f"Root is {type(ast).__name__}, not a SELECT-shaped query"
-        raise QueryRejectedError(OutcomeReason.NON_SELECT_ROOT, msg)
-
-    # Order matters: security-relevant checks fire before ergonomic ones so
-    # the audit reason names the actual problem. WRITEABLE_CTE before any
-    # RETURNING-bearing construct so a `WITH a AS (DELETE ... RETURNING ...)`
-    # attributes to the writeable CTE, not the incidentally-present
-    # RETURNING (which the bare top-level path can't reach anyway —
-    # `exp.Returning` only appears under write nodes, which NON_SELECT_ROOT
-    # rejects first). Tables before SELECT_STAR so `SELECT * FROM pg_class`
-    # attributes to the system schema, not the ergonomic star rule.
-    _check_ctes_read_only(ast)
-    _check_no_recursive_cte(ast)
-    _check_no_select_into(ast)
-    _check_no_offset(ast)
-    _check_no_fetch(ast)
-    _check_no_locking_reads(ast)
-    referenced_tables = _check_tables(ast, allowed_tables=allowed_tables)
-    _check_no_denied_functions(ast)
-    _check_no_bare_keyword_columns(ast)
+        _reject(
+            OutcomeReason.MULTI_STATEMENT,
+            f"Got {len(statements)} statements; only one is allowed",
+        )
+    root = _unwrap(statements[0].stmt)
+    if not isinstance(root, pb.SelectStmt):
+        _reject(
+            OutcomeReason.NON_SELECT_ROOT,
+            f"Root is {type(root).__name__}, not a SELECT-shaped query",
+        )
+    # Security reasons before ergonomic ones: the audit row names the real problem.
+    walk = _walk(root)
+    _check_shape(walk)
+    referenced = _check_tables(walk, allowed_tables)
+    columns = {
+        relation_of(table): {pg_name(name) for name in names}
+        for table, names in (table_columns or {}).items()
+    }
+    calls = list(_calls_as_fields(walk, columns))
+    _check_functions(walk, calls)
     if ban_select_star:
-        _check_no_select_star(ast)
-        _check_no_whole_row_refs(ast)
-        _check_no_whole_row_calls(ast)
-
-    normalized_sql = _to_sql(ast, normalize=True)
-    return ParsedQuery(
-        ast=ast,
-        normalized_sql=normalized_sql,
-        referenced_tables=referenced_tables,
-    )
+        _check_whole_rows(walk, calls)
+    return ParsedQuery(root, _statement_text(raw_sql, statements[0]), referenced)
 
 
-def _to_sql(
-    ast: exp.Query, *, limit: int | None = None, normalize: bool = False
-) -> str:
-    """Write `ast` as SQL; any failure is a PARSE_ERROR reject, not an unaudited
-    500. Writing recurses, so a tree that parsed can still overflow here, and
-    sqlglot raises plain `TypeError` and the like for some odd arguments."""
-    try:
-        if limit is not None:
-            ast = inject_limit(ast, limit)
-        return ast.sql(dialect="postgres", normalize=normalize)
-    except RecursionError as exc:
-        msg = "SQL nesting is too deep to serialize"
-        raise QueryRejectedError(OutcomeReason.PARSE_ERROR, msg) from exc
-    except Exception as exc:
-        msg = "SQL cannot be rewritten; use a simpler form"
-        raise QueryRejectedError(OutcomeReason.PARSE_ERROR, msg) from exc
+def render_checked(parsed: ParsedQuery, limit: int) -> str:
+    """The SQL to run: the checked text itself, as a subquery with our LIMIT.
+
+    Read back, it must be exactly the wrapper around the checked tree."""
+    sql = _WRAPPER.format(parsed.normalized_sql, limit)
+    statements = _parse(sql)
+    (expected,) = _parse(_WRAPPER.format("SELECT 1", limit))
+    found, blank = _wrapped(statements[0]), _wrapped(expected)
+    same = len(statements) == 1 and _same_tree(_unwrap(found.subquery), parsed.ast)
+    found.ClearField("subquery")
+    blank.ClearField("subquery")
+    if not same or not _same_tree(statements[0], expected):
+        _reject(OutcomeReason.PARSE_ERROR, "SQL cannot be wrapped safely")
+    return sql
 
 
-def inject_limit(ast: exp.Query, n: int) -> exp.Query:
-    """Replace any LIMIT on the root with `n`. Returns the modified AST.
-
-    Uses sqlglot's `Expression.limit(n)`, which clobbers an existing LIMIT
-    rather than appending. Idempotent; safe to re-emit via `.sql()`.
-    """
-    return ast.limit(n)
-
-
-def render_checked(
-    ast: exp.Query, limit: int, *, allowed_tables: set[str], ban_select_star: bool
-) -> str:
-    """The SQL to execute for a validated `ast`, with its LIMIT injected.
-
-    sqlglot writes some string arguments back without their quotes
-    (`DATE_BIN(a, b, 'x); RESET ROLE; ...')`), so a harmless string becomes SQL.
-    The written text therefore goes through every check again, and exactly that
-    text runs: writing it once more could change it again. Our own LIMIT is left
-    out of the check (older sqlglot cannot read one after `ROLLUP (...)`) and
-    goes on its own line, where a trailing comment cannot swallow it."""
-    sql = _to_sql(ast, limit=limit)
-    body, sep, _ = sql.rpartition(f" LIMIT {limit}")
-    if not sep or body + sep != sql:
-        msg = "SQL cannot be rewritten safely; use a simpler form"
-        raise QueryRejectedError(OutcomeReason.PARSE_ERROR, msg)
-    parse_and_validate(
-        body, allowed_tables=allowed_tables, ban_select_star=ban_select_star
-    )
-    return f"{body}\nLIMIT {limit}"
-
-
-def extract_limit(ast: exp.Query) -> int | None:
-    """Return the integer LIMIT on the root expression, or `None` if absent
-    or non-integer-literal.
-
-    Used by the executor to honor a user-supplied `LIMIT N` smaller than
-    the server's `DEFAULT_LIMIT` / `HARD_LIMIT`. Without this, the
-    executor would clobber the user's `LIMIT 3` with `LIMIT 11` and the
-    user gets 10 rows + `truncated=True` instead of 3 rows. The
-    most-restrictive-wins resolution lives in `executor.run_query`; this
-    function just reads what the user wrote.
-
-    A `WITH ... SELECT ... LIMIT N` construct stores the LIMIT on the
-    body `Select`, not on the wrapping `With`; this unwraps that case so
-    the executor sees the user's intent. Non-literal LIMITs (parameter
-    placeholders, expressions) return `None` — we can't reason about
-    them at parse time, so the executor falls back to its own clamp.
-    """
-    body = ast.this if isinstance(ast, exp.With) else ast
-    limit_node = body.args.get("limit") if hasattr(body, "args") else None
-    if limit_node is None:
-        return None
-    expr = getattr(limit_node, "expression", None)
-    if isinstance(expr, exp.Literal):
-        try:
-            return int(expr.this)
-        except (TypeError, ValueError):
-            return None
+def extract_limit(root: Message) -> int | None:
+    """The query's own `LIMIT n` / `FETCH FIRST n`, or `None` if not a number."""
+    limit = _unwrap(root.limit_count)
+    if (
+        isinstance(limit, pb.A_Const)
+        and limit.HasField("ival")
+        and limit.ival.ival >= 0
+    ):
+        return int(limit.ival.ival)
     return None
 
 
-def _check_no_select_into(ast: exp.Query) -> None:
-    for sel in ast.find_all(exp.Select):
-        if sel.args.get("into") is not None:
-            msg = "SELECT INTO writes a new table and is not allowed"
-            raise QueryRejectedError(OutcomeReason.SELECT_INTO, msg)
+def pg_name(name: str) -> str:
+    """`name` as PostgreSQL cuts it: at 63 bytes, never inside a character."""
+    return name.encode()[:63].decode(errors="ignore")
 
 
-def _check_no_offset(ast: exp.Query) -> None:
-    """Reject OFFSET — there is no server-side pagination tool surface.
+def relation_of(db_table: str) -> Relation:
+    """The schema and name of a `db_table`, which may be `schema"."name`."""
+    schema, dot, name = db_table.strip('"').partition('"."')
+    return (pg_name(schema), pg_name(name)) if dot else ("public", pg_name(schema))
 
-    The truncation `hint` already steers the agent toward keyset pagination
-    (`WHERE id > <last_seen_id> ORDER BY id LIMIT N`); OFFSET would push
-    them toward unstable, slow OFFSET pagination. Caught at parser layer so
-    the audit row carries the right reason.
-    """
-    if ast.find(exp.Offset) is not None:
-        msg = (
-            "OFFSET is not supported. Use keyset pagination "
-            "(WHERE id > <last_seen_id> ORDER BY id LIMIT N) instead."
+
+def _reject(reason: OutcomeReason, detail: str) -> NoReturn:
+    raise QueryRejectedError(reason, detail)
+
+
+def _parse(sql: str) -> list[Message]:
+    if "\0" in sql:  # libpg_query would stop reading here
+        _reject(OutcomeReason.PARSE_ERROR, "SQL contains a NUL character")
+    try:
+        return list(postgast.parse(sql).stmts)
+    except Exception as exc:  # a syntax error, too deep, not UTF-8, ...
+        raise QueryRejectedError(OutcomeReason.PARSE_ERROR, str(exc)) from exc
+
+
+def _statement_text(raw_sql: str, statement: Message) -> str:
+    raw = raw_sql.encode()[statement.stmt_location :]  # offsets are in bytes
+    return (raw[: statement.stmt_len] if statement.stmt_len else raw).decode()
+
+
+def _wrapped(statement: Message) -> Message:
+    return statement.stmt.select_stmt.from_clause[0].range_subselect
+
+
+def _same_tree(left: Any, right: Any) -> bool:
+    """Equal but for text positions. A loop: a deep tree would overflow `==`."""
+    todo = [(left, right)]
+    while todo:
+        a, b = todo.pop()
+        if not isinstance(a, Message) or not isinstance(b, Message):
+            if a != b:
+                return False
+            continue
+        a_fields, b_fields = (
+            {f.name: v for f, v in m.ListFields() if f.name not in _POSITION_FIELDS}
+            for m in (a, b)
         )
-        raise QueryRejectedError(OutcomeReason.DISALLOWED_CONSTRUCT, msg)
+        if a.DESCRIPTOR != b.DESCRIPTOR or a_fields.keys() != b_fields.keys():
+            return False
+        for name, x in a_fields.items():
+            y = b_fields[name]
+            if isinstance(x, MutableSequence):
+                if len(x) != len(y):
+                    return False
+                todo.extend(zip(x, y, strict=True))
+            else:
+                todo.append((x, y))
+    return True
 
 
-def _check_no_fetch(ast: exp.Query) -> None:
-    """Reject `FETCH FIRST/NEXT N ROWS ONLY` — SQL-standard pagination.
-
-    Cousin of OFFSET: same agent-friendly-but-server-hostile pattern. Use
-    LIMIT N (which `inject_limit` clamps server-side anyway). Caught at
-    parser layer so the closed "no pagination" promise in the truncation
-    hint doesn't lie to the agent.
-    """
-    if ast.find(exp.Fetch) is not None:
-        msg = (
-            "FETCH FIRST/NEXT ROWS is not supported. Use LIMIT N instead; "
-            "the server clamps it to the configured cap."
-        )
-        raise QueryRejectedError(OutcomeReason.DISALLOWED_CONSTRUCT, msg)
+def _unwrap(node: Message) -> Message | None:
+    """The message inside libpg_query's `Node` wrapper."""
+    while isinstance(node, pb.Node):
+        kind = node.WhichOneof("node")
+        if kind is None:
+            return None
+        node = getattr(node, kind)
+    return node
 
 
-def _check_no_locking_reads(ast: exp.Query) -> None:
-    """Reject `FOR UPDATE` / `FOR SHARE` / `FOR NO KEY UPDATE` / `FOR KEY SHARE`.
-
-    The `mcp_readonly_role` has no UPDATE / DELETE grants, so PG would
-    reject these at execution. Catching at parser layer is defense in depth
-    and yields a clearer audit reason than `EXECUTION_ERROR` would.
-    """
-    if ast.find(exp.Lock) is not None:
-        msg = (
-            "Locking reads (FOR UPDATE / FOR SHARE) are not supported on the "
-            "read-only MCP surface."
-        )
-        raise QueryRejectedError(OutcomeReason.DISALLOWED_CONSTRUCT, msg)
+def _children(node: Message) -> Iterator[tuple[str, Message]]:
+    for descriptor, value in node.ListFields():
+        if descriptor.message_type is not None:
+            for item in (value,) if isinstance(value, Message) else value:
+                child = _unwrap(item)
+                if child is not None:
+                    yield descriptor.name, child
 
 
-def _check_ctes_read_only(ast: exp.Query) -> None:
-    for cte in ast.find_all(exp.CTE):
-        body = cte.this
-        if not isinstance(body, exp.Query):
-            alias = cte.alias or "<unnamed>"
-            msg = (
-                f"CTE '{alias}' body is {type(body).__name__}; "
-                "INSERT/UPDATE/DELETE inside WITH is not allowed"
-            )
-            raise QueryRejectedError(OutcomeReason.WRITEABLE_CTE, msg)
+def _names(parts: Iterable[Message]) -> list[str | None]:
+    """The parts of a dotted name; `None` for `*` and for a subscript."""
+    return [p.string.sval if p.HasField("string") else None for p in parts]
 
 
-def _check_no_select_star(ast: exp.Query) -> None:
-    """Reject every `Star` that reaches a `Select` projection.
+@dataclass
+class _Walk:
+    nodes: list[Message] = field(default_factory=list)
+    # Each table reference, with the CTE it names.
+    tables: list[tuple[Message, Message | None]] = field(default_factory=list)
+    projected: list[Message] = field(default_factory=list)
+    fields: list[tuple[Message, Scope]] = field(default_factory=list)
+    cte_at: dict[int, Message] = field(default_factory=dict)
 
-    Looking at `Star.parent` alone is not enough — three real bypass
-    shapes nest the `Star` deeper than the direct parent:
-
-    - `SELECT (t.*) FROM ... t`            — `Star → Column → Paren → Select`
-    - `SELECT to_jsonb(t.*) FROM ... t`    — `Star → Column → Anonymous → Select`
-    - `SELECT json_agg(t.*) FROM ... t`    — `Star → Column → Anonymous → Select`
-
-    All three land every column of the referenced row in one scalar and
-    would render the "agents must enumerate columns explicitly" defense
-    cosmetic. The companion `_check_no_whole_row_refs` catches the
-    no-Star variants (`row_to_json(t)`, `SELECT t`, `CAST(t AS TEXT)`,
-    `json_agg(t)`).
-
-    Walk the ancestor chain of every `Star`. If we hit `exp.Count` first,
-    accept (the only PG aggregate that legitimately takes `*`). If we hit
-    a `Select` first, reject — the Star is in a projection. Walking the
-    chain (rather than picking specific node classes) is intentionally
-    structural: any wrapper sqlglot introduces between projection and
-    Star (Paren, Anonymous, Cast, …) is treated the same way.
-    """
-    for star in ast.find_all(exp.Star):
-        cur = star.parent
-        while cur is not None:
-            if isinstance(cur, exp.Count):
-                # COUNT(*) (and COUNT(DISTINCT *)) are the only typed
-                # aggregate where `*` is the canonical argument. Every
-                # other aggregate (SUM/AVG/MIN/MAX/...) takes a column
-                # expression — `*` is either a parser-ambiguous shape
-                # or a wrapped-row attempt. Restricting the carve-out
-                # to Count keeps the rule narrow.
-                break
-            if isinstance(cur, exp.Select):
-                qualifier = star.parent
-                if isinstance(qualifier, exp.Column):
-                    name = (
-                        qualifier.args.get("table") and qualifier.args["table"].name
-                    ) or "?"
-                    msg = (
-                        f"Qualified '{name}.*' is rejected; enumerate "
-                        "columns explicitly"
-                    )
-                else:
-                    msg = "Bare SELECT * is rejected; enumerate columns explicitly"
-                raise QueryRejectedError(OutcomeReason.SELECT_STAR, msg)
-            cur = cur.parent
+    def of(self, kind: Any) -> list[Any]:
+        return [n for n in self.nodes if isinstance(n, kind)]
 
 
-def _check_no_whole_row_refs(ast: exp.Query) -> None:
-    """Reject bare-table-alias columns in any Select's projection list.
+def _walk(root: Message) -> _Walk:
+    """Visit every node, with the CTEs and the SELECTs it sees.
 
-    The Star check above catches every shape with an `exp.Star` node, but
-    several PG expressions return whole-row tuples without using `*`:
-
-    - `SELECT t FROM ... t`              — bare row alias as a Column
-    - `SELECT row_to_json(t) FROM ... t` — alias inside an Anonymous func
-    - `SELECT to_jsonb(t) FROM ... t`
-    - `SELECT json_agg(t) FROM ... t`
-    - `SELECT array_agg(t) FROM ... t`
-    - `SELECT CAST(t AS TEXT) FROM ... t` — PG renders the row as text
-
-    All five land every column of the row in a single value. Same
-    defense intent as the SELECT * ban; same audit reason
-    (`SELECT_STAR`) so the agent's hint is consistent.
-
-    Approach: build the set of every `Table.alias_or_name` anywhere in
-    the AST (covers FROM and JOIN aliases plus CTE references), then for
-    each `Select`'s projection list, recursively find every `exp.Column`
-    that has no `table` qualifier and whose name matches a known alias.
-    The match is conservative — a real column whose name collides with a
-    FROM alias would be a false positive, but in practice curated-view
-    columns do not collide with their own FROM aliases.
-    """
-    table_aliases: set[str] = set()
-    for table in ast.find_all(exp.Table):
-        alias_or_name = (table.alias_or_name or "").lower()
-        if alias_or_name:
-            table_aliases.add(alias_or_name)
-    if not table_aliases:
-        return
-
-    for sel in ast.find_all(exp.Select):
-        for projection in sel.expressions:
-            for col in projection.find_all(exp.Column):
-                if col.args.get("table") is not None:
-                    # Qualified column (`t.id`, `auth_permission.codename`).
-                    # The qualifier is the table alias; the column itself
-                    # is not a whole-row reference.
-                    continue
-                col_name = (col.name or "").lower()
-                if col_name in table_aliases:
-                    msg = (
-                        f"Bare reference to row alias '{col_name}' returns "
-                        "the whole row; enumerate columns explicitly"
-                    )
-                    raise QueryRejectedError(OutcomeReason.SELECT_STAR, msg)
-
-
-def _check_no_whole_row_calls(ast: exp.Query) -> None:
-    """Reject `t.to_jsonb`: with no such column it is `to_jsonb(t)`."""
-    for alias, name in _names_on_real_tables(ast):
-        if name in WHOLE_ROW_FUNCTIONS:
-            msg = (
-                f"'{alias}.{name}' calls {name}() on the whole row; enumerate "
-                "columns explicitly"
-            )
-            raise QueryRejectedError(OutcomeReason.SELECT_STAR, msg)
-
-
-def _names_on_real_tables(ast: exp.Query) -> list[tuple[str, str]]:
-    """Every `alias.name` as `(alias, name)`, where the alias is a table and not
-    a subquery or CTE: those may name an output column after a function."""
-    tables = {
-        table.alias_or_name.lower()
-        for table in ast.find_all(exp.Table)
-        if not _resolves_to_cte(table)
-    }
-    return [
-        (col.table, col.name.lower())
-        for col in ast.find_all(exp.Column)
-        if col.table.lower() in tables
+    A CTE sees the ones before it and the SELECTs around its WITH; the SELECT the
+    WITH belongs to sees all of its CTEs."""
+    walk = _Walk()
+    todo: list[tuple[Message, dict[str, Message], Scope, bool]] = [
+        (root, {}, None, False)
     ]
+    while todo:
+        node, ctes, scope, in_projection = todo.pop()
+        walk.nodes.append(node)
+        if isinstance(node, pb.ColumnRef | pb.A_Indirection):
+            walk.fields.append((node, scope))
+            if in_projection and isinstance(node, pb.ColumnRef):
+                walk.projected.append(node)
+        elif isinstance(node, pb.RangeVar):
+            cte = None if node.schemaname else ctes.get(node.relname)
+            walk.tables.append((node, cte))
+            if cte is not None:
+                walk.cte_at[node.location] = cte
+        select = isinstance(node, pb.SelectStmt)
+        if select:
+            for item in node.with_clause.ctes:
+                cte = item.common_table_expr
+                todo.append((cte, ctes, scope, in_projection))
+                ctes = {**ctes, cte.ctename: cte}
+            scope = (node, scope)
+        for member, child in _children(node):
+            if not select or member != "with_clause":
+                projected = in_projection or (select and member == "target_list")
+                todo.append((child, ctes, scope, projected))
+    return walk
 
 
-def _check_no_denied_functions(ast: exp.Query) -> None:
-    """Walk every function-call node and reject anything on the deny list.
-
-    `exp.Func` is sqlglot's base class for both typed function nodes
-    (`Count`, `Sum`, `CurrentUser`, `Version`, …) and `exp.Anonymous`
-    (functions sqlglot has no canonical class for). The previous walk
-    over `Anonymous` only missed typed nodes — `SELECT version()`,
-    `SELECT current_user`, `SELECT inet_server_addr()` all parse as
-    typed Func subclasses and bypassed the Anonymous-only check entirely.
-    Walking `Func` covers both.
-
-    Match on `.sql_name()` lowercased: sqlglot renders the canonical PG
-    identifier regardless of how the user wrote it (camelCase, mixed
-    case, dialect-quirky variants). For Anonymous nodes `.sql_name()`
-    falls back to the `name` attribute.
-
-    PostgreSQL also reads `(value).name` as the call `name(value)`. sqlglot
-    has a `Dot` for it, not a `Func`, so those names are checked as well. A
-    type name with its schema (`x::public.has_flag`) is a `Dot` too, not a call.
-    `alias.name` can be a call as well, but usually is a column (`t.version`), so
-    only `pg_*` is refused there.
-    """
-    for _, name in _names_on_real_tables(ast):
-        if name.startswith("pg_"):
-            _check_function_name(name)
-    for dot in ast.find_all(exp.Dot):
-        if isinstance(dot.expression, exp.Identifier) and not isinstance(
-            dot.parent, exp.DataType
-        ):
-            _check_function_name(dot.expression.name.lower())
-    for func in ast.find_all(exp.Func):
-        # Set-returning / table functions used in the PROJECTION (not FROM)
-        # escape the empty-name `exp.Table` guard in `_check_tables` (which
-        # only sees them in a FROM clause). `generate_series` / `unnest` map to
-        # TYPED sqlglot nodes whose `sql_name()` is an internal token, not the
-        # user-facing name, so the name deny-list below cannot catch them —
-        # match them on the public base classes instead (robust across sqlglot
-        # versions). The remaining PG SRFs (json/regexp expanders) parse as
-        # `exp.Anonymous` and fall through to `DENIED_SRF_FUNCTIONS` in the
-        # name check below. `SELECT generate_series(1, 1e9)` is the documented
-        # DoS-amplifier shape; the LIMIT-injection + 5s `statement_timeout`
-        # already bound it, but rejecting it here yields a clean
-        # `DISALLOWED_CONSTRUCT` audit reason instead of a wasted backend slot.
-        if isinstance(func, (exp.GenerateSeries, exp.UDTF)):
-            msg = (
-                "Set-returning / table functions (e.g. generate_series, "
-                "unnest) are not supported on the MCP surface; query a "
-                "whitelisted table instead."
+def _check_shape(walk: _Walk) -> None:
+    for cte in walk.of(pb.CommonTableExpr):
+        if not isinstance(_unwrap(cte.ctequery), pb.SelectStmt):
+            _reject(
+                OutcomeReason.WRITEABLE_CTE,
+                f"CTE '{cte.ctename}': INSERT/UPDATE/DELETE inside WITH is not allowed",
             )
-            raise QueryRejectedError(OutcomeReason.DISALLOWED_CONSTRUCT, msg)
-        # `exp.Anonymous` keeps the actual function name in `.name` (the
-        # `this` arg); its `sql_name()` returns the useless "ANONYMOUS"
-        # default. Typed Func subclasses (Count, CurrentUser, Version,
-        # InetServerAddr, ...) put the canonical SQL identifier in
-        # `sql_name()`; their `.name` is often the FIRST ARGUMENT (e.g.
-        # `Count.name == '*'` for `COUNT(*)`), not the function name.
-        # Pick the right attribute per node kind.
-        name = (
-            (func.name if isinstance(func, exp.Anonymous) else func.sql_name()) or ""
-        ).lower()
-        _check_function_name(name)
+    unsupported = OutcomeReason.DISALLOWED_CONSTRUCT
+    selects = walk.of(pb.SelectStmt)
+    if any(s.with_clause.recursive for s in selects):
+        _reject(unsupported, "WITH RECURSIVE is not supported on the MCP surface")
+    if any(s.HasField("into_clause") for s in selects):
+        _reject(
+            OutcomeReason.SELECT_INTO, "SELECT INTO writes a new table: not allowed"
+        )
+    if any(s.HasField("limit_offset") for s in selects):
+        _reject(
+            unsupported,
+            "OFFSET is not supported. Use keyset pagination "
+            "(WHERE id > <last_seen_id> ORDER BY id LIMIT N) instead.",
+        )
+    if any(s.limit_option == pb.LIMIT_OPTION_WITH_TIES for s in selects):
+        _reject(unsupported, "FETCH ... WITH TIES is not supported. Use LIMIT N.")
+    if any(s.locking_clause for s in selects):
+        _reject(unsupported, "Locking reads (FOR UPDATE / FOR SHARE) are not supported")
+
+
+def _check_tables(walk: _Walk, allowed_tables: Collection[str]) -> set[str]:
+    if walk.of(pb.RangeFunction) or walk.of(pb.RangeTableFunc) or walk.of(pb.JsonTable):
+        _reject(
+            OutcomeReason.DISALLOWED_CONSTRUCT,
+            "Table-valued functions in FROM are not supported on the MCP surface",
+        )
+    allowed = {relation_of(table): table for table in allowed_tables}
+    referenced = set()
+    for table, cte in walk.tables:
+        schema, name = table.schemaname, table.relname
+        if schema in SYSTEM_SCHEMAS or schema.startswith("pg_"):
+            _reject(OutcomeReason.SYSTEM_SCHEMA, f"Schema '{schema}' is off limits")
+        if not schema and name.startswith("pg_"):
+            _reject(OutcomeReason.SYSTEM_SCHEMA, f"Table '{name}' is in pg_*")
+        if cte is not None:
+            continue
+        db_table = allowed.get((schema or "public", name))
+        if db_table is None:
+            full_name = f"{schema}.{name}" if schema else name
+            _reject(
+                OutcomeReason.DISALLOWED_TABLE,
+                f"Table '{full_name}' is not on the MCP whitelist",
+            )
+        referenced.add(db_table)
+    return referenced
+
+
+def _check_functions(walk: _Walk, calls: list[tuple[str, str]]) -> None:
+    for call in walk.of(pb.FuncCall):
+        _check_function_name(_names(call.funcname)[-1] or "")
+    for keyword in walk.of(pb.SQLValueFunction):  # current_user, current_date, ...
+        op = pb.SQLValueFunctionOp.Name(keyword.op)
+        _check_function_name(op.removeprefix("SVFOP_").lower())
+    for _, name in calls:
+        # Every `has_*` takes two arguments or more.
+        if name not in NOT_CALLABLE_AS_FIELD and not name.startswith("has_"):
+            _check_function_name(name)
 
 
 def _check_function_name(name: str) -> None:
     if name in DENIED_SRF_FUNCTIONS:
-        # Set-returning functions without a typed node (json/regexp expanders);
-        # the typed ones are caught by the isinstance check in the caller. Same
-        # closed-construct audit reason so the two paths read alike.
-        msg = (
-            f"Set-returning function '{name}' is not supported on the MCP "
-            "surface; query a whitelisted table instead."
+        _reject(
+            OutcomeReason.DISALLOWED_CONSTRUCT,
+            f"Set-returning function '{name}' is not supported on the MCP surface",
         )
-        raise QueryRejectedError(OutcomeReason.DISALLOWED_CONSTRUCT, msg)
-    if name in DENIED_FUNCTIONS_EXACT:
-        msg = f"Function '{name}' is on the deny list"
-        raise QueryRejectedError(OutcomeReason.DISALLOWED_FUNCTION, msg)
-    for prefix in DENIED_FUNCTIONS_PREFIX:
-        if name.startswith(prefix):
-            msg = f"Function '{name}' (prefix '{prefix}*') is on the deny list"
-            raise QueryRejectedError(OutcomeReason.DISALLOWED_FUNCTION, msg)
+    if (
+        name in DENIED_FUNCTIONS_EXACT
+        or name.startswith(DENIED_FUNCTIONS_PREFIX)
+        or _CROSSTAB.fullmatch(name)
+    ):
+        _reject(OutcomeReason.DISALLOWED_FUNCTION, f"Function '{name}' is denied")
 
 
-def _check_no_bare_keyword_columns(ast: exp.Query) -> None:
-    """Reject parenthesis-less PG built-ins (`SELECT current_user FROM ...`).
+def _check_whole_rows(walk: _Walk, calls: list[tuple[str, str]]) -> None:
+    star = OutcomeReason.SELECT_STAR
+    counted = {  # `count(t.*)` returns a number
+        arg.column_ref.location
+        for call in walk.of(pb.FuncCall)
+        if _names(call.funcname)[-1] == "count"
+        for arg in call.args
+        if arg.HasField("column_ref")
+    }
+    stars = [r for r in walk.of(pb.ColumnRef) if r.location not in counted]
+    if any(r.fields[-1].HasField("a_star") for r in stars) or any(
+        i.indirection[-1].HasField("a_star") for i in walk.of(pb.A_Indirection)
+    ):
+        _reject(star, "SELECT * is rejected; enumerate columns explicitly")
+    for row, name in calls:
+        if name in WHOLE_ROW_FUNCTIONS:
+            _reject(star, f"'{row}.{name}' calls a function on the whole row")
+    aliases = {
+        t.alias.aliasname if t.HasField("alias") else t.relname for t, _ in walk.tables
+    }
+    for ref in walk.projected:
+        names = _names(ref.fields)
+        if len(names) == 1 and names[0] in aliases:
+            _reject(star, f"'{names[0]}' returns the whole row; name its columns")
 
-    PG accepts several built-ins as bare identifiers — no parentheses.
-    sqlglot parses these as `exp.Column(name='current_user', table=None)`,
-    which the function-deny-list walk above cannot see (it only walks
-    `exp.Func` nodes). The companion check here closes that gap by
-    looking at unqualified Column nodes whose name matches a known
-    server-identity keyword.
 
-    Qualified Columns (`t.current_user` — i.e. an actual column happening
-    to share a name with a PG keyword) are ignored: the qualifier proves
-    the reference is to a table column, not the bare keyword form.
-    """
-    for col in ast.find_all(exp.Column):
-        if col.args.get("table") is not None:
+# PostgreSQL reads `x.name` and `(x).name` as the call `name(x)` when `x` has no
+# column `name`. The rest finds those. `None` among the columns of a FROM item
+# says that it may have more, so that a doubt always ends in a call.
+
+
+def _calls_as_fields(walk: _Walk, known: Columns) -> Iterator[tuple[str, str]]:
+    """Each `x.name` that may be a call, as `(x, name)`."""
+    for node, scope in walk.fields:
+        if isinstance(node, pb.ColumnRef):
+            *_, row, name = [None, *_names(node.fields)]
+            if row and name and name not in _columns_of(row, scope, walk, known):
+                yield row, name
             continue
-        name = (col.name or "").lower()
-        if name in DENIED_BARE_KEYWORDS:
-            msg = (
-                f"Built-in '{name}' leaks server identity; the "
-                "function-deny-list rejects both bare and parenthesised forms."
-            )
-            raise QueryRejectedError(OutcomeReason.DISALLOWED_FUNCTION, msg)
+        for index, name in enumerate(_names(node.indirection)):
+            if name and (index or name not in _row_columns(node, scope, walk, known)):
+                yield "(...)", name
 
 
-def _check_no_recursive_cte(ast: exp.Query) -> None:
-    """Reject `WITH RECURSIVE ...` queries.
-
-    Recursive CTEs are a power-user feature unnecessary for the LLM-driven
-    read-only use case. They also enable a parameterless DoS shape — the
-    minimal `WITH RECURSIVE t(n,s) AS (VALUES (1, repeat('a', 4000))
-    UNION ALL SELECT n+1, s||s FROM t WHERE n<30) SELECT n, s FROM t`
-    burns memory exponentially up to `work_mem` x the statement_timeout
-    window without ever referencing a whitelisted table (the only `Table`
-    in the AST is the CTE alias `t`, which the table-whitelist check
-    correctly skips). The recursive-CTE-no-table bypass cannot be closed
-    by tightening the table check alone — it needs a structural reject
-    here. Agents that need recursive aggregation should be rewritten as
-    iterative GROUP BY / window functions.
-    """
-    for with_node in ast.find_all(exp.With):
-        if with_node.args.get("recursive"):
-            msg = (
-                "WITH RECURSIVE is not supported on the MCP surface. "
-                "Use iterative aggregation (GROUP BY, window functions) "
-                "or escalate to operators."
-            )
-            raise QueryRejectedError(OutcomeReason.DISALLOWED_CONSTRUCT, msg)
+def _row_columns(
+    node: Message, scope: Scope, walk: _Walk, known: Columns
+) -> set[str | None]:
+    """The columns of `s` in `(s).name`, if `s` is a row and not a column."""
+    names = _names(node.arg.column_ref.fields)
+    if len(names) != 1 or names[0] is None:
+        return {None}
+    outer = scope
+    while outer is not None:  # any column named `s`, even further out, comes first
+        for _, item in _from_items(outer[0]):
+            if not _item_columns(item, walk, known).isdisjoint({names[0], None}):
+                return {None}
+        outer = outer[1]
+    return _columns_of(names[0], scope, walk, known)
 
 
-def _pg_name(identifier: exp.Expression | None) -> str:
-    """The name PostgreSQL sees: lower case unless quoted. A-Z only: `str.lower`
-    also turns the Kelvin sign into `k`."""
-    name = identifier.name if identifier is not None else ""
-    quoted = identifier is not None and identifier.args.get("quoted")
-    return name if quoted else name.translate(_ASCII_LOWER)
+def _columns_of(row: str, scope: Scope, walk: _Walk, known: Columns) -> set[str | None]:
+    """The columns of the nearest FROM item named `row`."""
+    while scope is not None:
+        for name, item in _from_items(scope[0]):
+            if name == row:
+                return _item_columns(item, walk, known)
+        scope = scope[1]
+    return {None}
 
 
-def _resolves_to_cte(table: exp.Table) -> bool:
-    """True if `table`'s name resolves to a CTE that is IN SCOPE for it.
-
-    CTE names are lexically scoped, so a flat "is this name a CTE anywhere
-    in the statement" test is unsound: an inner-scoped CTE that happens to
-    share a real table's name would mask an OUTER-scope reference to that
-    real table, letting a non-whitelisted table slip past the whitelist
-    check (the role grants still reject it, but the parser layer must not
-    blindly defer). Confirmed bypass shape:
-
-        SELECT s.x FROM secret_table s
-        JOIN (WITH secret_table AS (SELECT 1 AS x) SELECT x FROM secret_table) q
-        ON TRUE
-
-    The outer `FROM secret_table` is a real table; the inner CTE only
-    shadows the name *inside the subquery*. So resolve scope explicitly:
-    walk the node's ancestors and treat `name` as a CTE reference only when
-    an enclosing query defines a CTE of that name. sqlglot attaches a `WITH`
-    to the query it decorates (a sibling of that query's `FROM`, not an
-    ancestor of the table), so we read each ancestor query's `.ctes` — the
-    public accessor that stays correct across sqlglot versions (the internal
-    arg key for the `WITH` has changed between releases). Walking to the root
-    query also covers a table inside a later CTE body referencing an earlier
-    sibling CTE, since the owning query's `.ctes` lists both.
-
-    `public.t` is never a CTE, `"T"` is not `t`, and a CTE sees only the ones
-    before it: `WITH t AS (SELECT x FROM t)` reads the real table.
-    """
-    if table.args.get("db") is not None:
-        return False
-    name = _pg_name(table.this)
-    inside: exp.Expression | None = None
-    node = table.parent
-    while node is not None:
-        for cte in getattr(node, "ctes", ()):
-            if cte is inside:
-                break
-            alias = cte.args.get("alias")
-            if alias is not None and _pg_name(alias.this) == name:
-                return True
-        if isinstance(node, exp.CTE):
-            inside = node
-        node = node.parent
-    return False
+def _from_items(select: Message) -> Iterator[tuple[str, Message | None]]:
+    """Each FROM item with the name the query calls it by."""
+    todo = [_unwrap(item) for item in select.from_clause]
+    while todo:
+        item = todo.pop()
+        if isinstance(item, pb.JoinExpr):
+            if item.HasField("alias"):
+                yield item.alias.aliasname, None
+                continue
+            if item.HasField("join_using_alias"):
+                yield item.join_using_alias.aliasname, None
+            todo += [_unwrap(item.larg), _unwrap(item.rarg)]
+        elif isinstance(item, pb.RangeTableSample):
+            todo.append(_unwrap(item.relation))
+        elif isinstance(item, pb.RangeVar | pb.RangeSubselect):
+            name = item.relname if isinstance(item, pb.RangeVar) else ""
+            yield item.alias.aliasname or name, item
 
 
-def _check_tables(
-    ast: exp.Query,
-    *,
-    allowed_tables: set[str],
-) -> set[str]:
-    """Validate every table reference and return the set of touched tables.
+def _item_columns(item: Message | None, walk: _Walk, known: Columns) -> set[str | None]:
+    if isinstance(item, pb.RangeSubselect):
+        columns = _output_columns(_unwrap(item.subquery))
+    elif not isinstance(item, pb.RangeVar):
+        return {None}
+    elif cte := walk.cte_at.get(item.location):
+        columns = _output_columns(_unwrap(cte.ctequery))
+        columns = _renamed(columns, cte.aliascolnames)
+    else:  # the database may have columns that Django does not declare
+        table = known.get((item.schemaname or "public", item.relname), ())
+        return {*(_names(item.alias.colnames) or table), *SYSTEM_COLUMNS, None}
+    columns = _renamed(columns, item.alias.colnames)
+    return {None} if columns is None else set(columns)
 
-    References that resolve to an IN-SCOPE CTE are skipped (they look like
-    `exp.Table(name='q')` but resolve to the CTE body, which has already
-    been walked) — see `_resolves_to_cte` for why scope matters. System
-    catalogs (`pg_catalog`, `information_schema`, anything in the `pg_*`
-    namespace) are rejected even when nominally on the whitelist.
-    """
-    allowed_lower = {t.lower() for t in allowed_tables}
-    referenced: set[str] = set()
 
-    for table in ast.find_all(exp.Table):
-        schema = (table.db or "").lower()
-        name = (table.name or "").lower()
-        if not name:
-            # sqlglot represents table-valued constructs in FROM clauses
-            # as `exp.Table(name="")` — `FROM generate_series(1, N)`,
-            # `FROM unnest(...)`, `FROM json_to_recordset(...)`, and the
-            # bare `FROM dblink(text, text)`. An empty-name Table would
-            # satisfy the whitelist check trivially (no name to compare),
-            # and the function deny-list only walks `exp.Anonymous` so
-            # functions used as table-valued constructs in FROM never reach
-            # it. Without this guard, `generate_series(1, 10_000_000)` is a
-            # DoS amplifier and `dblink` is an egress channel. Reject as a
-            # closed construct so the audit row carries `DISALLOWED_CONSTRUCT`
-            # rather than a "table not on whitelist" misattribution.
-            msg = (
-                "Table-valued functions in FROM (e.g. generate_series, "
-                "unnest, dblink, json_to_recordset) are not supported on "
-                "the MCP surface; query a whitelisted table instead."
-            )
-            raise QueryRejectedError(OutcomeReason.DISALLOWED_CONSTRUCT, msg)
-        if schema in SYSTEM_SCHEMAS or schema.startswith("pg_"):
-            msg = f"Schema '{schema}' is off limits"
-            raise QueryRejectedError(OutcomeReason.SYSTEM_SCHEMA, msg)
-        if not schema and name.startswith("pg_"):
-            msg = f"Table '{name}' is in the pg_* namespace"
-            raise QueryRejectedError(OutcomeReason.SYSTEM_SCHEMA, msg)
-        if _resolves_to_cte(table):
-            continue
-        if name not in allowed_lower:
-            msg = f"Table '{name}' is not on the MCP whitelist"
-            raise QueryRejectedError(OutcomeReason.DISALLOWED_TABLE, msg)
-        referenced.add(name)
-    return referenced
+def _renamed(
+    columns: list[str | None] | None, names: Iterable[Message]
+) -> list[str | None] | None:
+    new = _names(names)
+    return None if columns is None else new + columns[len(new) :]
+
+
+def _output_columns(query: Message | None) -> list[str | None] | None:
+    while isinstance(query, pb.SelectStmt) and query.op != pb.SETOP_NONE:
+        query = query.larg
+    if not isinstance(query, pb.SelectStmt):
+        return None
+    if query.values_lists:
+        width = len(query.values_lists[0].list.items)
+        return [f"column{i + 1}" for i in range(width)]
+    columns: list[str | None] = []
+    for item in query.target_list:
+        target = item.res_target
+        value = _unwrap(target.val)
+        if isinstance(value, pb.ColumnRef) and value.fields[-1].HasField("a_star"):
+            return None
+        columns.append(target.name or _output_name(value))
+    return columns
+
+
+def _output_name(value: Message | None) -> str | None:
+    """The name PostgreSQL gives an unnamed column; `None` unless certain."""
+    while isinstance(value, pb.TypeCast):
+        value = _unwrap(value.arg)
+        if not isinstance(value, pb.ColumnRef | pb.FuncCall | pb.TypeCast):
+            return None  # named after the type
+    if isinstance(value, pb.ColumnRef):
+        return _names(value.fields)[-1]
+    if isinstance(value, pb.FuncCall):
+        return _names(value.funcname)[-1]
+    if isinstance(value, pb.SubLink) and value.sub_link_type == pb.EXPR_SUBLINK:
+        columns = _output_columns(_unwrap(value.subselect))
+        return columns[0] if columns else None
+    return None

@@ -159,9 +159,13 @@ class TestReadOnlyTransaction:
             cur.execute("SELECT count(*) FROM ro_probe")
             assert cur.fetchone() == (0,)
 
-    def test_drift_reports_a_read_write_transaction(self):
+    def test_drift_reports_the_transaction_settings(self):
         with transaction.atomic(), connection.cursor() as cur:
             cur.execute(f"SET LOCAL ROLE {_ROLE}")
             for name, value in EXPECTED_SESSION_GUCS.items():
                 cur.execute(f"SET LOCAL {name} = '{value}'")
-            assert session_drift(cur, _ROLE) == {"transaction_read_only": ("on", "off")}
+            cur.execute("SET LOCAL standard_conforming_strings = off")
+            assert session_drift(cur, _ROLE) == {
+                "transaction_read_only": ("on", "off"),
+                "standard_conforming_strings": ("on", "off"),
+            }

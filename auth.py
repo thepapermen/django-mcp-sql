@@ -73,7 +73,7 @@ _AMBIGUOUS_WARN_DEDUP_SECONDS = 3600
 # consumer's global `DATA_UPLOAD_MAX_MEMORY_SIZE`, which the library cannot
 # assume is small — so an authenticated-but-compromised token holder cannot
 # force a much larger body into a worker via the auth-class body precache.
-# Note this cap is also the only bound on parser *input* size — sqlglot
+# Note this cap is also the only bound on parser *input* size — it
 # parses in-worker, before any DB `statement_timeout` applies — so a 1 MiB
 # adversarial query (authed) is the accepted tradeoff for SQL headroom; a
 # parse-time guard is where to harden if that ever surfaces.

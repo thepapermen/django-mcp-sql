@@ -39,6 +39,7 @@ from django.db import transaction
 from mcp_sql.conf import Profile
 from mcp_sql.conf import mcp_sql_settings
 from mcp_sql.parser import SYSTEM_SCHEMAS
+from mcp_sql.parser import pg_name
 
 if TYPE_CHECKING:
     from django.db.backends.utils import CursorWrapper
@@ -188,6 +189,13 @@ def own_fields(model: Any) -> list[Any]:
     return list(model._meta.concrete_model._meta.local_concrete_fields)
 
 
+def declared_columns(profile: Profile) -> dict[str, set[str]]:
+    """Every column of the profile's tables, hidden ones too, as
+    `{db_table: columns}`."""
+    models = [apps.get_model(entry) for entry in profile.allowed_models]
+    return {m._meta.db_table: {f.column for f in own_fields(m)} for m in models}
+
+
 def readable_columns(profile: Profile) -> dict[str, dict[str, "Field[Any, Any]"]]:
     """Resolve the profile's column rules to `{db_table: {column: field}}`,
     restricted tables only.
@@ -234,12 +242,7 @@ def readable_columns(profile: Profile) -> dict[str, dict[str, "Field[Any, Any]"]
         if not kept:
             msg = f"{where}: 'exclude' leaves no readable column."
             raise GrantsReconcileError(msg)
-        # Cut as PostgreSQL cuts it: at 63 bytes, never inside a character.
-        out[table] = {
-            f.column.encode()[:PG_MAX_NAME_BYTES].decode(errors="ignore"): f
-            for n, f in own.items()
-            if n in kept
-        }
+        out[table] = {pg_name(f.column): f for n, f in own.items() if n in kept}
     return out
 
 

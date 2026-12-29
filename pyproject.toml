@@ -5,7 +5,7 @@
 # or similar — see RELEASING.md for the recipe). The Python distribution
 # name is `django-mcp-sql`; the import name remains `mcp_sql`. The
 # Postgres-specific implementation (NOLOGIN role + GUCs + curated views +
-# sqlglot postgres dialect) is the reason the name is not
+# libpg_query grammar) is the reason the name is not
 # `django-mcp-mysql` etc. — the package wouldn't port without a redesign.
 #
 # Build mechanics: `pip install <repo>/source/mcp_sql/` installs the
@@ -81,10 +81,13 @@ dependencies = [
     # which `validation._validate_token_storage` requires at boot, but still
     # stored its own client-registration access tokens in cleartext.
     "django-oauth-toolkit>=3.4.1,<4",
-    # The parser is the security boundary and sqlglot bumps majors often
-    # with breaking AST changes — deliberately the tightest cap; widen
-    # per-major only after the CI matrix proves it.
-    "sqlglot>=30.7,<31",
+    # The parser is the security boundary: 0.x, so capped at the minor. It bundles
+    # libpg_query, the C grammar of PostgreSQL 18; 18.1.0 (postgast 0.3) is the
+    # first that checks its own stack depth. Why this one: docs/architecture.md.
+    "postgast>=0.5,<0.6",
+    # Reads postgast's tree. Older versions crash the process on a deep one when
+    # the thread's stack is small, once their depth limit is lifted (parser.py).
+    "protobuf>=7.34,<8",
     # Official MCP SDK; the FastMCP / ToolAnnotations surface used is stable
     # within 1.x.
     "mcp>=1.27,<2",
@@ -272,7 +275,7 @@ exclude_lines = [
 # mypy cannot import under the real `mcp_sql` name. `make typecheck` (and
 # CI's `typecheck` job) create a throwaway `.mypy-pkg/mcp_sql -> ..` symlink
 # on `mypy_path`, then run `mypy -p mcp_sql`; the `.mypy-pkg/` dir is
-# gitignored. sqlglot ships `py.typed`; the remaining untyped deps (mcp,
+# gitignored. the untyped deps (mcp,
 # a2wsgi, oauth2_provider) are silenced by `ignore_missing_imports`.
 python_version = "3.11"
 plugins = ["mypy_django_plugin.main", "mypy_drf_plugin.main"]
