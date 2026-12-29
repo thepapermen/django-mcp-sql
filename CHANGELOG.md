@@ -5,6 +5,28 @@ All notable changes to `django-mcp-sql` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Changed
+
+- **Breaking: the app refuses to start unless OAuth tokens are stored as
+  hashes.** `OAUTH2_PROVIDER["COMPLIANT_BCP_RFC9700_TOKEN_STORAGE"]` must be
+  `True`, otherwise startup raises `ImproperlyConfigured` naming the setting.
+  django-oauth-toolkit's default stores access and refresh tokens in
+  cleartext, usable by anyone who can read its tables. To upgrade:
+  1. Add the setting. It affects every OAuth client in the project, and
+     `REFRESH_TOKEN_GRACE_PERIOD_SECONDS` must stay 0 with it.
+  2. Upgrade, run `migrate` and restart every process: sign-in fails on one
+     still running django-oauth-toolkit 3.2 against the migrated database.
+  3. Delete all stored access and refresh tokens: those issued before the
+     switch stay readable in the database and keep working. Users sign in
+     again. The commands are in `docs/oauth.md` → "Token storage".
+- The minimum `django-oauth-toolkit` is now 3.4.1 (was 3.2): 3.4.0 added that
+  setting but did not apply it to every token it stores. From 3.4 on, a token
+  whose client sent a `resource` parameter (RFC 8707) is accepted only at that
+  URL, so behind a TLS proxy Django must see the public scheme and host (e.g.
+  via `SECURE_PROXY_SSL_HEADER`), or such tokens get a 401.
+
 ## 0.1.0b6 - 2026-11-09
 
 ### Added

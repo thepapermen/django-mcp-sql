@@ -525,6 +525,32 @@ def _validate_tool_surfaces(cfg: Mapping[str, Any]) -> None:
         paths[entry["PATH"]] = owner
 
 
+def _validate_token_storage() -> None:
+    """DOT must store access and refresh tokens as hashes only.
+
+    With DOT's default (`False`) both token tables hold usable bearer tokens,
+    so whoever can read them (a backup, an admin account, an SQL tool) can act
+    as the token's user. Read through `oauth2_settings`, the object DOT itself
+    consults, rather than the raw `OAUTH2_PROVIDER` dict: a DOT too old to know
+    the setting then fails here too, instead of ignoring the key and storing
+    readable tokens. Exactly `True`, so a truthy string such as "False" is not
+    taken for consent."""
+    # Lazy: importing it reads Django settings, and this module must stay
+    # importable without them (`make test-install`).
+    from oauth2_provider.settings import oauth2_settings
+
+    value = getattr(oauth2_settings, "COMPLIANT_BCP_RFC9700_TOKEN_STORAGE", None)
+    if value is not True:
+        msg = (
+            "OAUTH2_PROVIDER['COMPLIANT_BCP_RFC9700_TOKEN_STORAGE'] must be True "
+            f"(got {value!r}): without it django-oauth-toolkit stores access and "
+            "refresh tokens in cleartext. Add the setting (it needs "
+            "django-oauth-toolkit 3.4.1 or later), then delete the tokens stored "
+            "before it was on (docs/oauth.md, 'Token storage')."
+        )
+        raise ImproperlyConfigured(msg)
+
+
 def validate_mcp_sql_settings(cfg: Mapping[str, Any]) -> None:
     """Validate the `MCP_SQL` settings dict on startup.
 
@@ -535,6 +561,7 @@ def validate_mcp_sql_settings(cfg: Mapping[str, Any]) -> None:
     - Each profile in `PROFILES` has non-empty unique ROLE /
       PERMISSION_CODENAME / GROUP_NAME and `app_label.ModelName`-shaped
       `ALLOWED_MODELS`; model resolution is deferred to runtime.
+    - `OAUTH2_PROVIDER` must have DOT store tokens as hashes only.
 
     Raises `ImproperlyConfigured` on any violation so Django startup
     halts with a single, focused error rather than a cascade of
@@ -576,3 +603,4 @@ def validate_mcp_sql_settings(cfg: Mapping[str, Any]) -> None:
     _validate_profiles(cfg["PROFILES"])
     _validate_cloud_clients(cfg.get("CLOUD_CLIENTS", []))
     _validate_tool_surfaces(cfg)
+    _validate_token_storage()

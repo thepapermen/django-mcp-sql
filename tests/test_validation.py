@@ -6,9 +6,13 @@ assert the focused `ImproperlyConfigured` is raised.
 """
 
 import copy
+import os
+import subprocess
+import sys
 
 import pytest
 from django.core.exceptions import ImproperlyConfigured
+from mcp_sql.apps import McpSqlConfig
 from mcp_sql.validation import validate_mcp_sql_settings
 
 VALID = {
@@ -214,3 +218,56 @@ class TestSessionContextImportCheck:
     def test_absent_and_none_accepted(self):
         validate_mcp_sql_settings(copy.deepcopy(VALID))
         validate_mcp_sql_settings(_cfg(SESSION_CONTEXT=None))
+
+
+class TestTokenStorage:
+    """The app must not start while DOT would store tokens in cleartext."""
+
+    SETTING = "COMPLIANT_BCP_RFC9700_TOKEN_STORAGE"
+
+    def _assert_refused(self):
+        with pytest.raises(ImproperlyConfigured, match=self.SETTING):
+            McpSqlConfig.validate_settings()  # what `ready()` calls
+
+    def test_django_does_not_start(self):
+        """A real boot, so the wiring from `ready()` is covered too."""
+        code = (
+            "import django; from django.conf import settings; "
+            f"settings.OAUTH2_PROVIDER.pop({self.SETTING!r}); django.setup()"
+        )
+        result = subprocess.run(  # noqa: S603 — fixed argv, no shell
+            [sys.executable, "-c", code],
+            env={**os.environ, "DJANGO_SETTINGS_MODULE": "mcp_sql.tests.settings"},
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        assert result.returncode != 0
+        assert "ImproperlyConfigured" in result.stderr
+        assert self.SETTING in result.stderr
+
+    def test_missing_setting_rejected(self, settings):
+        settings.OAUTH2_PROVIDER = {
+            k: v for k, v in settings.OAUTH2_PROVIDER.items() if k != self.SETTING
+        }
+        self._assert_refused()
+
+    def test_empty_oauth2_provider_rejected(self, settings):
+        settings.OAUTH2_PROVIDER = {}
+        self._assert_refused()
+
+    @pytest.mark.parametrize("value", [False, None, 1, "True", "False"])
+    def test_anything_but_true_rejected(self, settings, value):
+        settings.OAUTH2_PROVIDER = {**settings.OAUTH2_PROVIDER, self.SETTING: value}
+        self._assert_refused()
+
+    def test_dot_without_the_setting_rejected(self, monkeypatch):
+        """A DOT older than 3.4 does not know the setting and would ignore it:
+        its settings object raises `AttributeError` for the name."""
+        monkeypatch.setattr("oauth2_provider.settings.oauth2_settings", object())
+        self._assert_refused()
+
+    def test_true_accepted(self, settings):
+        settings.OAUTH2_PROVIDER = {**settings.OAUTH2_PROVIDER, self.SETTING: True}
+        McpSqlConfig.validate_settings()

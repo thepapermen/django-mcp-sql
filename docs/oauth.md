@@ -570,6 +570,51 @@ The 6 h hard cap on `access_token` lifetime is the worst-case fallback:
 even with no other action, a leaked or no-longer-needed token expires
 within 6 h.
 
+## Token storage
+
+`OAUTH2_PROVIDER["COMPLIANT_BCP_RFC9700_TOKEN_STORAGE"] = True` is required:
+without it the app raises `ImproperlyConfigured` at startup. With it,
+django-oauth-toolkit stores only a SHA-256 hash of each access and refresh
+token it issues, so reading the token tables (a backup, an admin account, an
+SQL tool) yields nothing that can be presented as a token.
+
+The setting applies to every OAuth client in the project, not only the MCP
+ones. Keep `OAUTH2_PROVIDER["REFRESH_TOKEN_GRACE_PERIOD_SECONDS"]` at 0 (the
+default) with it: within a grace period django-oauth-toolkit answers with the
+previously issued token, which is no longer stored, so the refresh request
+fails. This package does not check that at startup; `manage.py check --deploy`
+reports it as `oauth2_provider.E001`.
+
+**Turning it on in an existing install.** Tokens issued earlier stay readable
+in the database *and keep working*, so delete them:
+
+1. Upgrade, add the setting, run `migrate` (it applies django-oauth-toolkit's
+   own migrations too) and restart every process. Sign-in fails on a process
+   still running django-oauth-toolkit 3.2 once the database is migrated.
+2. When every process runs with the setting (one without it still writes
+   readable tokens), run in `python manage.py shell`:
+
+   ```python
+   from oauth2_provider.models import AccessToken, RefreshToken
+
+   RefreshToken.objects.all().delete()
+   AccessToken.objects.all().delete()
+   ```
+
+   Delete all rows, not only the readable ones: whoever copied an old refresh
+   token may already have exchanged it for tokens stored as hashes.
+3. This ends every OAuth client's access in the project. Users sign in again
+   from their client; reissue any token your own code created. Tokens
+   in older backups stop working with the rows, unless such a backup is
+   restored; then repeat step 2.
+
+Three limits. Authorization codes are still stored as issued; they are
+single-use, expire in 60 s and need the PKCE verifier. Only tokens
+django-oauth-toolkit issues are hashed: a row your own code creates with
+`AccessToken.objects.create(token=...)` keeps its readable value. And the
+setting covers the database only: at `DEBUG` level the `oauthlib` logger
+writes tokens to the log, so keep it at `INFO` or above.
+
 ## Incident playbooks
 
 ### "The agent is hammering the database"
@@ -705,10 +750,10 @@ volume.
   internal use. Users re-OAuth silently (the session-trust gate at
   `/o/authorize/` runs without re-prompting MFA so long as the Django
   session is still valid) every 6 h, mediated by Claude Code. Technical
-  note: DOT 3.2.0 still emits a `refresh_token` field in the `/o/token/`
-  response, but `REFRESH_TOKEN_EXPIRE_SECONDS=0` sets its lifetime to
-  zero — it cannot actually be used to refresh. Effective behavior is
-  no-refresh; the field is cosmetic.
+  note: DOT still issues a `refresh_token`, and
+  `REFRESH_TOKEN_EXPIRE_SECONDS=0` means "no age expiry" to it, so a client
+  that does refresh gets a new access token (see the 0.1.0b6 "Known issues" in
+  the changelog). Every request still re-checks the account.
 - **Why no idle timeout?** Out of scope. The 6 h hard cap + logout
   revocation + the daily-volume Sentry alerts bound exposure for **every**
   consumer. A consumer that enables the **opt-in** session-existence gate

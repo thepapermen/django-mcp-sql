@@ -37,12 +37,12 @@ _DOC_FILES = [
 _PY_FENCE_RE = re.compile(r"```python\n(.*?)```", re.DOTALL)
 
 
-def _extract_mcp_sql_literal(text: str) -> str | None:
-    """Return the `MCP_SQL = {...}` dict literal in `text`, brace-balanced.
+def _extract_dict_literal(text: str, name: str) -> str | None:
+    """Return the `<name> = {...}` dict literal in `text`, brace-balanced.
 
-    Returns None if `text` has no `MCP_SQL = {` assignment.
+    Returns None if `text` has no `<name> = {` assignment.
     """
-    marker = "MCP_SQL = {"
+    marker = f"{name} = {{"
     start = text.find(marker)
     if start == -1:
         return None
@@ -55,7 +55,7 @@ def _extract_mcp_sql_literal(text: str) -> str | None:
             depth -= 1
             if depth == 0:
                 return text[start : i + 1]
-    msg = "unbalanced braces in MCP_SQL literal"
+    msg = f"unbalanced braces in {name} literal"
     raise AssertionError(msg)
 
 
@@ -67,7 +67,7 @@ def _complete_mcp_sql_blocks(markdown: str) -> list[str]:
     """
     blocks = []
     for body in _PY_FENCE_RE.findall(markdown):
-        literal = _extract_mcp_sql_literal(body)
+        literal = _extract_dict_literal(body, "MCP_SQL")
         if literal is not None and "..." not in literal:
             blocks.append(literal)
     return blocks
@@ -117,3 +117,18 @@ def test_readme_ships_a_complete_config_block():
         "README.md no longer contains a complete, paste-ready MCP_SQL config "
         "block — the install-snippet regression guard is now inert"
     )
+
+
+@pytest.mark.parametrize("name", ["README.md", "example/example/settings.py"])
+def test_shipped_oauth2_provider_block_boots(settings, name):
+    """The `OAUTH2_PROVIDER` block a consumer copies passes the startup checks
+    that read it (hashed token storage among them)."""
+    path = _REPO_ROOT / name
+    if not path.exists():
+        pytest.skip(f"{name} not present (installed-wheel test run)")
+    literal = _extract_dict_literal(path.read_text(), "OAUTH2_PROVIDER")
+    assert literal is not None, f"{name} no longer shows an OAUTH2_PROVIDER block"
+    ns: dict = {}
+    exec(literal, ns)  # noqa: S102 — trusted, repo-owned doc content
+    settings.OAUTH2_PROVIDER = ns["OAUTH2_PROVIDER"]
+    validate_mcp_sql_settings(settings.MCP_SQL)

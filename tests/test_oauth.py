@@ -229,17 +229,17 @@ class TestOAuthTokenEndpointHappyPath:
         assert body["scope"] == "mcp:sql"
         assert "access_token" in body
         # `REFRESH_TOKEN_EXPIRE_SECONDS=0` does NOT prevent DOT from issuing
-        # a refresh_token field — it just sets its lifetime to 0 seconds.
-        # The refresh token is structurally present but immediately expired
-        # and so cannot be used to refresh. Effectively-no-refresh-tokens,
-        # not literally-no-refresh-tokens.
-        assert "refresh_token" in body  # DOT 3.2.0 still mints them; expiry is 0s.
+        # a usable refresh token: DOT reads 0 as "no age expiry".
+        assert "refresh_token" in body
 
         # Verify the DB row matches what the response describes — defends
         # against a DOT regression that mis-binds the token's user/app/scope.
         from oauth2_provider.models import AccessToken
 
-        token_row = AccessToken.objects.get(token=body["access_token"])
+        # By checksum: the `token` column of an issued token is blank.
+        token_row = AccessToken.objects.get(
+            token_checksum=hashlib.sha256(body["access_token"].encode()).hexdigest()
+        )
         assert token_row.user_id == mcp_user.pk
         assert token_row.application_id == mcp_app.pk
         assert token_row.scope == "mcp:sql"
@@ -344,6 +344,86 @@ class TestOAuthTokenEndpointHappyPath:
         assert user.pk == mcp_user.pk
         assert token.application_id == mcp_app.pk
         assert "mcp:sql" in token.scope.split()
+
+
+@pytest.mark.django_db
+class TestTokenStorage:
+    """After a real sign-in the token tables hold nothing usable as a token."""
+
+    def test_no_usable_token_in_the_database_after_sign_in(
+        self, client, mcp_user, mcp_app, mcp_mfa_on, mcp_active_session
+    ):
+        import base64
+        import hashlib
+        import secrets as _secrets
+        from urllib.parse import parse_qs
+        from urllib.parse import urlparse
+
+        from django.db import connection
+        from mcp_sql.auth import MCPOAuth2Authentication
+        from oauth2_provider.models import AccessToken
+        from oauth2_provider.models import RefreshToken
+        from rest_framework.test import APIRequestFactory
+
+        def authenticate(bearer):
+            return MCPOAuth2Authentication().authenticate(
+                APIRequestFactory().post(
+                    "/mcp/sql/", HTTP_AUTHORIZATION=f"Bearer {bearer}"
+                )
+            )
+
+        verifier = _secrets.token_urlsafe(64)
+        challenge = (
+            base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+            .rstrip(b"=")
+            .decode("ascii")
+        )
+        redirect_uri = "http://127.0.0.1:9999"
+        client.force_login(mcp_user)
+        response = client.get(
+            reverse("authorize"),
+            {
+                "client_id": "mcp-sql",
+                "response_type": "code",
+                "redirect_uri": redirect_uri,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+            },
+        )
+        assert response.status_code == HTTPStatus.FOUND, response.content
+        code = parse_qs(urlparse(response["Location"]).query)["code"][0]
+        response = client.post(
+            reverse("token"),
+            data={
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": redirect_uri,
+                "client_id": "mcp-sql",
+                "code_verifier": verifier,
+            },
+        )
+        assert response.status_code == HTTPStatus.OK, response.content
+        issued = response.json()
+
+        # The issued token works, so the checks below are about a live token.
+        assert authenticate(issued["access_token"]) is not None
+
+        for model, raw in (
+            (AccessToken, issued["access_token"]),
+            (RefreshToken, issued["refresh_token"]),
+        ):
+            row = model.objects.get(user=mcp_user)
+            assert row.token == ""
+            assert row.token_checksum == hashlib.sha256(raw.encode()).hexdigest()
+            # Every column, as a database reader sees it.
+            table = connection.ops.quote_name(model._meta.db_table)
+            with connection.cursor() as cursor:
+                cursor.execute(f"SELECT t::text FROM {table} t")  # noqa: S608
+                dump = "\n".join(line for (line,) in cursor.fetchall())
+            assert row.token_checksum in dump
+            assert raw not in dump
+            # The stored hash is not itself accepted as a token.
+            assert authenticate(row.token_checksum) is None
 
 
 @pytest.mark.django_db
