@@ -342,6 +342,7 @@ MCP_SQL = {
 }
 
 OAUTH2_PROVIDER = {
+    # Required: this class or a subclass of it (or the app won't boot).
     "OAUTH2_VALIDATOR_CLASS": "mcp_sql.oauth.MCPOAuth2Validator",
     "SCOPES": {"mcp:sql": "Read-only SQL surface for MCP agents"},
     "DEFAULT_SCOPES": ["mcp:sql"],

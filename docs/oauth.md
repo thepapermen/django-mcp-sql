@@ -606,7 +606,9 @@ OAUTH2_PROVIDER = {
   django-oauth-toolkit apply to every OAuth client in the project.
 - **What still ends access early:** logout deletes the user's refresh tokens
   with the access tokens, and every MCP request re-checks the account, MFA, the
-  assignment and the opt-in session gate. **A password change revokes
+  assignment and the opt-in session gate. A refresh by a user who is inactive or
+  no longer assigned is refused and ends that sign-in: given access again, they
+  consent again. (One that no client tried to refresh meanwhile continues.) **A password change revokes
   nothing**, neither access nor refresh tokens; use the snippet under
   [Revoking access](#revoking-access).
 - **`REFRESH_TOKEN_EXPIRE_SECONDS`** is django-oauth-toolkit's own idle limit,
@@ -615,8 +617,12 @@ OAUTH2_PROVIDER = {
   also how long `python manage.py cleartokens` keeps replaced refresh tokens.
   If you run that on a schedule, a stolen token is only noticed within this
   time: when the owner comes back later, their old token is refused, but the
-  thief's sign-in goes on until the cap or the owner's logout. At `0` there is no idle limit and
-  `cleartokens` never deletes replaced tokens, so the table keeps growing.
+  thief's sign-in goes on until the cap or the owner's logout. At `0` there is
+  no idle limit and `cleartokens` never deletes replaced tokens, so the table
+  keeps growing.
+- To add stricter rules of your own, subclass `mcp_sql.oauth.MCPOAuth2Validator`
+  and name the subclass in `OAUTH2_PROVIDER["OAUTH2_VALIDATOR_CLASS"]`. The app
+  won't boot with any other validator: none of the rules above would apply.
 - Clients that registered while refresh tokens were off may need to be added
   again before they use them.
 

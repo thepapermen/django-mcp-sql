@@ -598,6 +598,28 @@ def _validate_token_storage() -> None:
         raise ImproperlyConfigured(msg)
 
 
+def _validate_oauth_validator() -> None:
+    """DOT must use `MCPOAuth2Validator` or a subclass of it.
+
+    It enforces the client, scope and PKCE rules, the refresh-token switch and
+    cap, and the logout guarantees. DOT's stock validator, its default,
+    enforces none of them, and nothing else would report that. A subclass is
+    how a consumer adds stricter rules of its own."""
+    # Lazy: these need Django settings and loaded models.
+    from mcp_sql.oauth import MCPOAuth2Validator
+    from oauth2_provider.settings import oauth2_settings
+
+    value = oauth2_settings.OAUTH2_VALIDATOR_CLASS
+    if not (isinstance(value, type) and issubclass(value, MCPOAuth2Validator)):
+        msg = (
+            "OAUTH2_PROVIDER['OAUTH2_VALIDATOR_CLASS'] must be "
+            f"'mcp_sql.oauth.MCPOAuth2Validator' or a subclass of it (got {value!r}): "
+            "any other class drops this package's rules for clients, scopes, PKCE, "
+            "refresh tokens and logout."
+        )
+        raise ImproperlyConfigured(msg)
+
+
 # Upper bound for REFRESH_TOKEN_MAX_AGE_SECONDS: ten years. Far beyond any
 # real use; a huge value would overflow `timedelta` at every token exchange.
 _REFRESH_TOKEN_MAX_AGE_LIMIT = 10 * 365 * 24 * 3600
@@ -657,8 +679,9 @@ def validate_mcp_sql_settings(cfg: Mapping[str, Any]) -> None:
     - Each profile in `PROFILES` has non-empty unique ROLE /
       PERMISSION_CODENAME / GROUP_NAME and `app_label.ModelName`-shaped
       `ALLOWED_MODELS`; model resolution is deferred to runtime.
-    - `OAUTH2_PROVIDER` must have DOT store tokens as hashes only, and
-      detect refresh-token reuse when refresh tokens are on.
+    - `OAUTH2_PROVIDER` must have DOT store tokens as hashes only, use this
+      package's validator (or a subclass), and detect refresh-token reuse
+      when refresh tokens are on.
 
     Raises `ImproperlyConfigured` on any violation so Django startup
     halts with a single, focused error rather than a cascade of
@@ -701,4 +724,5 @@ def validate_mcp_sql_settings(cfg: Mapping[str, Any]) -> None:
     _validate_cloud_clients(cfg.get("CLOUD_CLIENTS", []))
     _validate_tool_surfaces(cfg)
     _validate_token_storage()
+    _validate_oauth_validator()
     _validate_refresh_tokens(cfg.get("REFRESH_TOKEN_MAX_AGE_SECONDS", 0))

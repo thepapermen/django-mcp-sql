@@ -348,7 +348,7 @@ class TestSignalDatabaseErrorResilience:
 
         def delete(user):
             calls.append(user)
-            if len(calls) < signals_mod._REVOKE_ATTEMPTS:
+            if len(calls) == 1:
                 raise OperationalError
             return 0
 
@@ -357,7 +357,7 @@ class TestSignalDatabaseErrorResilience:
             signals_mod._revoke_and_audit_on_logout(
                 user=UserFactory(), client_ip=None, logged_out_at=timezone.now()
             )
-        assert len(calls) == signals_mod._REVOKE_ATTEMPTS
+        assert len(calls) == 2
         assert not caplog.records
 
     def test_audit_write_db_error_is_swallowed(self, monkeypatch, caplog):

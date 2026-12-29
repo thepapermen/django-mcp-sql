@@ -6,11 +6,8 @@ The surface under test is `pricing` (`conftest.configure_surface`), backed by
 `mcp_sql.tests.testapp.surface_tools`.
 """
 
-import base64
-import hashlib
 import json
 import logging
-import secrets
 from http import HTTPStatus
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -44,6 +41,7 @@ from mcp_sql.tests.conftest import SURFACE_SCOPE
 from mcp_sql.tests.conftest import configure_surface
 from mcp_sql.tests.conftest import surface_entry
 from mcp_sql.tests.oauth_flow import approve
+from mcp_sql.tests.oauth_flow import pkce_pair
 from mcp_sql.tests.oauth_flow import redirect_query
 from mcp_sql.tests.testapp.models import Widget
 from mcp_sql.tests.testapp.surface_tools import INTERNAL_FAILURE_DETAIL
@@ -93,16 +91,6 @@ def _call(
     )
     assert response.status_code == HTTPStatus.OK, response.content
     return response.json()["result"]
-
-
-def _pkce_pair() -> tuple[str, str]:
-    verifier = secrets.token_urlsafe(64)
-    challenge = (
-        base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
-        .rstrip(b"=")
-        .decode("ascii")
-    )
-    return verifier, challenge
 
 
 def _authorize_url(challenge: str, scope: str | None = SURFACE_SCOPE) -> str:
@@ -399,7 +387,7 @@ class TestAuthorizeGate:
     def test_surface_user_gets_surface_code_and_token(
         self, client, tool_surface, surface_user, mcp_app, mcp_mfa_on
     ):
-        verifier, challenge = _pkce_pair()
+        verifier, challenge = pkce_pair()
         client.force_login(surface_user)
         response = approve(client, challenge, SURFACE_SCOPE)
         query = redirect_query(response)
@@ -423,19 +411,19 @@ class TestAuthorizeGate:
         self, client, tool_surface, surface_user, mcp_mfa_on, scope
     ):
         client.force_login(surface_user)
-        response = client.get(_authorize_url(_pkce_pair()[1], scope=scope))
+        response = client.get(_authorize_url(pkce_pair()[1], scope=scope))
         assert response.status_code == HTTPStatus.FORBIDDEN
 
     def test_sql_user_denied_the_surface_scope(
         self, client, tool_surface, mcp_user, mcp_mfa_on
     ):
         client.force_login(mcp_user)
-        response = client.get(_authorize_url(_pkce_pair()[1]))
+        response = client.get(_authorize_url(pkce_pair()[1]))
         assert response.status_code == HTTPStatus.FORBIDDEN
 
     def test_no_mfa_denied(self, client, tool_surface, surface_user, mcp_mfa_off):
         client.force_login(surface_user)
-        response = client.get(_authorize_url(_pkce_pair()[1]))
+        response = client.get(_authorize_url(pkce_pair()[1]))
         assert response.status_code == HTTPStatus.FORBIDDEN
 
     def test_staff_flag_not_required(
@@ -444,7 +432,7 @@ class TestAuthorizeGate:
         """The surface's group is the grant; `surface_user` is not staff."""
         assert not surface_user.is_staff
         client.force_login(surface_user)
-        response = approve(client, _pkce_pair()[1], SURFACE_SCOPE)
+        response = approve(client, pkce_pair()[1], SURFACE_SCOPE)
         assert "code" in redirect_query(response)
 
     def test_inactive_account_denied_by_the_gate(self, tool_surface, surface_user):
@@ -467,7 +455,7 @@ class TestAuthorizeGate:
         self, client, tool_surface, surface_user, mcp_mfa_on
     ):
         client.force_login(surface_user)
-        url = _authorize_url(_pkce_pair()[1]) + "&scope=mcp:sql"
+        url = _authorize_url(pkce_pair()[1]) + "&scope=mcp:sql"
         assert client.get(url).status_code == HTTPStatus.FORBIDDEN
 
     def test_both_scopes_at_once_never_issued(  # noqa: PLR0913 — fixtures
@@ -477,7 +465,7 @@ class TestAuthorizeGate:
         surface_user.user_permissions.add(*mcp_user.user_permissions.all())
         client.force_login(surface_user)
         response = client.get(
-            _authorize_url(_pkce_pair()[1], scope=f"mcp:sql%20{SURFACE_SCOPE}")
+            _authorize_url(pkce_pair()[1], scope=f"mcp:sql%20{SURFACE_SCOPE}")
         )
         assert response.status_code == HTTPStatus.FOUND
         query = parse_qs(urlparse(response["Location"]).query)
@@ -488,7 +476,7 @@ class TestAuthorizeGate:
         self, client, tool_surface, surface_user, mcp_app, mcp_mfa_on
     ):
         client.force_login(surface_user)
-        response = client.get(_authorize_url(_pkce_pair()[1]))
+        response = client.get(_authorize_url(pkce_pair()[1]))
         assert response.status_code == HTTPStatus.OK
         assert SURFACE_RESOURCE_NAME in response.content.decode()
 
@@ -497,7 +485,7 @@ class TestAuthorizeGate:
     ):
         """A consent form re-posted with another scope is gated on THAT."""
         client.force_login(surface_user)
-        url = _authorize_url(_pkce_pair()[1])
+        url = _authorize_url(pkce_pair()[1])
         initial = client.get(url).context["form"].initial
         form = {k: v for k, v in initial.items() if v is not None}
         response = client.post(url, data={**form, "scope": "mcp:sql", "allow": "1"})
@@ -513,7 +501,7 @@ class TestAuthorizeGate:
             staticmethod(lambda user, scopes=None: None),
         )
         client.force_login(mcp_user)
-        query = redirect_query(approve(client, _pkce_pair()[1], SURFACE_SCOPE))
+        query = redirect_query(approve(client, pkce_pair()[1], SURFACE_SCOPE))
         assert "code" not in query
         assert query["error"] == ["access_denied"]
 

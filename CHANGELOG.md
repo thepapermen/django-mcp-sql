@@ -30,6 +30,11 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   accepted with no age limit, although the docs said they were disabled. Now
   none are issued and all existing ones are refused, for every OAuth client in
   the project, so users consent once per `ACCESS_TOKEN_EXPIRE_SECONDS` (6 h).
+- **Breaking: the app refuses to start unless
+  `OAUTH2_PROVIDER["OAUTH2_VALIDATOR_CLASS"]` is
+  `mcp_sql.oauth.MCPOAuth2Validator` or a subclass of it.** The documented setup
+  already sets it. Without it django-oauth-toolkit's own validator ran and none
+  of this package's OAuth rules applied.
 - **The curated `mcp-sql` client now shows the consent page** (migration
   `0014`), like every other client.
 - **Breaking:** a model listed twice in one profile's `ALLOWED_MODELS` now stops
@@ -60,8 +65,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 - `MCP_SQL["REFRESH_TOKEN_MAX_AGE_SECONDS"]` (default 0 = off) turns refresh
   tokens on with a hard cap counted from the consent. It requires
   `OAUTH2_PROVIDER["REFRESH_TOKEN_REUSE_PROTECTION"] = True`. Migration `0013`
-  adds the table that records each consent. See `docs/oauth.md` → "Refresh
-  tokens (opt-in)".
+  adds the table that records each consent. A refresh by a user who is inactive
+  or no longer assigned is refused and ends that sign-in. See `docs/oauth.md` →
+  "Refresh tokens (opt-in)".
 - **Column rights.** An `ALLOWED_MODELS` entry may limit the readable columns
   of its table by Django field name: `("app.Model", {"fields": ["id", "name"]})`.
   Plain entries behave as before.

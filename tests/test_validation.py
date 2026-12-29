@@ -13,6 +13,7 @@ import sys
 import pytest
 from django.core.exceptions import ImproperlyConfigured
 from mcp_sql.apps import McpSqlConfig
+from mcp_sql.oauth import MCPOAuth2Validator
 from mcp_sql.tests.settings import MCP_SQL as BASE_MCP_SQL
 from mcp_sql.validation import validate_mcp_sql_settings
 
@@ -355,3 +356,28 @@ class TestRefreshTokens:
             validate_mcp_sql_settings(_REFRESH_ON)
         settings.OAUTH2_PROVIDER = provider
         validate_mcp_sql_settings(_REFRESH_ON)
+
+
+class _StricterValidator(MCPOAuth2Validator):
+    pass
+
+
+class TestOAuthValidatorClass:
+    def test_a_subclass_is_accepted(self, settings):
+        settings.OAUTH2_PROVIDER = {
+            **settings.OAUTH2_PROVIDER,
+            "OAUTH2_VALIDATOR_CLASS": _StricterValidator,
+        }
+        validate_mcp_sql_settings(BASE_MCP_SQL)
+
+    def test_the_stock_validator_is_refused(self, settings):
+        provider = dict(settings.OAUTH2_PROVIDER)
+        stock = "oauth2_provider.oauth2_validators.OAuth2Validator"
+        settings.OAUTH2_PROVIDER = {**provider, "OAUTH2_VALIDATOR_CLASS": stock}
+        with pytest.raises(ImproperlyConfigured, match="OAUTH2_VALIDATOR_CLASS"):
+            validate_mcp_sql_settings(BASE_MCP_SQL)
+        # Left out, DOT falls back to the same class.
+        del provider["OAUTH2_VALIDATOR_CLASS"]
+        settings.OAUTH2_PROVIDER = provider
+        with pytest.raises(ImproperlyConfigured, match="OAUTH2_VALIDATOR_CLASS"):
+            validate_mcp_sql_settings(BASE_MCP_SQL)

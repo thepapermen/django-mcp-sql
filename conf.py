@@ -593,6 +593,14 @@ def refresh_tokens_enabled() -> bool:
     return bool(mcp_sql_settings.REFRESH_TOKEN_MAX_AGE_SECONDS > 0)
 
 
+def supported_grant_types() -> list[str]:
+    """The OAuth grant types `/o/token/` serves, as advertised to clients."""
+    return [
+        "authorization_code",
+        *(["refresh_token"] if refresh_tokens_enabled() else []),
+    ]
+
+
 def mcp_sql_config() -> "McpSqlSettings":
     """Typed view of the raw `settings.MCP_SQL` dict.
 

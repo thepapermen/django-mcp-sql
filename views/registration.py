@@ -19,7 +19,7 @@ from django.views.decorators.http import require_POST
 from mcp_sql import throttle
 from mcp_sql.conf import mcp_sql_config
 from mcp_sql.conf import mcp_sql_settings
-from mcp_sql.conf import refresh_tokens_enabled
+from mcp_sql.conf import supported_grant_types
 from oauth2_provider.models import Application
 
 # RFC 8252 §7.3 specifies `127.0.0.1` and `[::1]` as the loopback hostnames
@@ -71,9 +71,7 @@ def _registration_response(
     return a byte-shape-identical 201 — the block must not be
     distinguishable from a successful registration.
     """
-    grant_types = ["authorization_code"]
-    if refresh_tokens_enabled() and "refresh_token" in requested_grant_types:
-        grant_types.append("refresh_token")
+    grant_types = [g for g in supported_grant_types() if g in requested_grant_types]
     return JsonResponse(
         {
             "client_id": client_id,

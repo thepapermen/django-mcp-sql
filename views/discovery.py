@@ -10,7 +10,7 @@ from django.urls import reverse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_safe
 from mcp_sql.conf import mcp_sql_settings
-from mcp_sql.conf import refresh_tokens_enabled
+from mcp_sql.conf import supported_grant_types
 
 
 def _issuer(request: HttpRequest) -> str:
@@ -138,10 +138,7 @@ def authorization_server_metadata(request):
                 ),
                 "scopes_supported": _scopes_supported(),
                 "response_types_supported": ["code"],
-                "grant_types_supported": [
-                    "authorization_code",
-                    *(["refresh_token"] if refresh_tokens_enabled() else []),
-                ],
+                "grant_types_supported": supported_grant_types(),
                 "code_challenge_methods_supported": ["S256"],
                 "token_endpoint_auth_methods_supported": ["none"],
                 "revocation_endpoint_auth_methods_supported": ["none"],

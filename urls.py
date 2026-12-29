@@ -29,6 +29,7 @@ from mcp_sql.views.discovery import protected_resource_metadata
 from mcp_sql.views.discovery import surface_protected_resource_metadata
 from mcp_sql.views.mcp_endpoint import mcp_endpoint
 from mcp_sql.views.oauth_authorize import MCPAuthorizationView
+from mcp_sql.views.oauth_token import MCPTokenView
 from mcp_sql.views.registration import register_client
 from mcp_sql.views.surface_endpoint import build_surface_endpoint
 from oauth2_provider import views as oauth2_views
@@ -77,9 +78,7 @@ urlpatterns = [
         cap_request_body()(MCPAuthorizationView.as_view()),
         name="authorize",
     ),
-    path(
-        "o/token/", cap_request_body()(oauth2_views.TokenView.as_view()), name="token"
-    ),
+    path("o/token/", cap_request_body()(MCPTokenView.as_view()), name="token"),
     path(
         "o/revoke_token/",
         cap_request_body()(oauth2_views.RevokeTokenView.as_view()),

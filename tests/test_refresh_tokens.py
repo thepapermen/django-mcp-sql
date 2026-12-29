@@ -5,12 +5,16 @@ import hashlib
 import secrets
 import threading
 import time
+import uuid
 from datetime import timedelta
 from http import HTTPStatus
+from importlib import import_module
 
 import pytest
 from django.db import connection
 from django.db import connections
+from django.db import transaction
+from django.db.migrations import RunSQL
 from django.db.models.query import QuerySet
 from django.db.models.sql import DeleteQuery
 from django.test import Client
@@ -25,6 +29,7 @@ from mcp_sql.tests.oauth_flow import consent
 from mcp_sql.tests.oauth_flow import exchange
 from mcp_sql.tests.oauth_flow import refresh
 from mcp_sql.tests.oauth_flow import sign_in
+from mcp_sql.views.oauth_token import MCPTokenView
 from oauth2_provider.models import AccessToken
 from oauth2_provider.models import Application
 from oauth2_provider.models import Grant
@@ -235,6 +240,54 @@ class TestOn:
             assert not model.objects.exists(), model
         assert _refused(refresh(client, body["refresh_token"]))
 
+    @pytest.mark.parametrize("lost", ["active", "permission"])
+    def test_a_user_without_access_loses_the_chain(
+        self, client, mcp_user, use_mcp_perm, lost
+    ):
+        token = sign_in(client, mcp_user)["refresh_token"]
+
+        def set_access(on):
+            if lost == "active":
+                type(mcp_user).objects.filter(pk=mcp_user.pk).update(is_active=on)
+            elif on:
+                mcp_user.user_permissions.add(use_mcp_perm)
+            else:
+                mcp_user.user_permissions.remove(use_mcp_perm)
+
+        set_access(False)
+        assert _refused(refresh(client, token))
+        assert not AccessToken.objects.exists()
+        # Access given back does not bring the old sign-in back.
+        set_access(True)
+        assert _refused(refresh(client, token))
+        assert "refresh_token" in sign_in(client, mcp_user)
+
+    def test_logout_leaves_other_applications_alone(self, client, mcp_user):
+        app = Application.objects.create(
+            name="other-app",
+            client_id="other",
+            client_type=Application.CLIENT_PUBLIC,
+            authorization_grant_type=Application.GRANT_AUTHORIZATION_CODE,
+            redirect_uris=LOOPBACK,
+        )
+        code = Grant.objects.create(
+            user=mcp_user,
+            application=app,
+            code="other",
+            expires=timezone.now() + timedelta(minutes=1),
+            redirect_uri=LOOPBACK,
+        )
+        token = RefreshToken.objects.create(
+            user=mcp_user,
+            application=app,
+            token=secrets.token_urlsafe(),
+            token_family=uuid.uuid4(),
+        )
+        sign_in(client, mcp_user)
+        _logout(mcp_user)
+        assert list(Grant.objects.all()) == [code]
+        assert list(RefreshToken.objects.all()) == [token]
+
     def test_logout_leaves_other_users_alone(
         self, client, mcp_user, mcp_user_factory, use_mcp_perm
     ):
@@ -244,6 +297,23 @@ class TestOn:
         sign_in(Client(), mcp_user)
         _logout(mcp_user)
         assert refresh(client, body["refresh_token"]).status_code == HTTPStatus.OK
+
+
+@pytest.mark.django_db
+def test_migration_hides_the_consent_records_from_the_read_role():
+    """`ALTER DEFAULT PRIVILEGES` may have granted SELECT when the table was
+    created. Tests run without migrations, so run this one's SQL here."""
+    migration = import_module("mcp_sql.migrations.0013_refresh_token_family")
+    table = MCPRefreshTokenFamily._meta.db_table
+    with connection.cursor() as cursor:
+        cursor.execute(f"GRANT SELECT ON {table} TO mcp_readonly_role")
+        for operation in migration.Migration.operations:
+            if isinstance(operation, RunSQL):
+                cursor.execute(operation.sql)
+        cursor.execute(
+            "SELECT has_table_privilege('mcp_readonly_role', %s, 'SELECT')", [table]
+        )
+        assert cursor.fetchone() == (False,)
 
 
 @pytest.mark.usefixtures("mcp_app", "mcp_mfa_on", "refresh_on")
@@ -380,6 +450,41 @@ class TestRaces:
         logout.finish()
         assert not AccessToken.objects.exists()
         assert not RefreshToken.objects.exists()
+
+    def test_logout_right_after_the_save_refuses_the_request(
+        self, token_request, mcp_user, monkeypatch
+    ):
+        """Before DOT's view reads the committed access token back."""
+        real = MCPTokenView.create_token_response
+
+        def then_logout(view, request):
+            result = real(view, request)
+            _logout(mcp_user)
+            return result
+
+        monkeypatch.setattr(MCPTokenView, "create_token_response", then_logout)
+        response = token_request()
+        assert _refused(response)
+        assert response["Content-Type"] == "application/json"
+        assert response["Cache-Control"] == "no-store"
+        assert not AccessToken.objects.exists()
+        assert not RefreshToken.objects.exists()
+
+    def test_an_exchange_skips_a_locked_record_when_pruning(
+        self, client, mcp_user, settings
+    ):
+        _turn_on(settings)
+        stale = sign_in(client, mcp_user)["refresh_token"]
+        _age(stale, CAP + 1)
+        code, verifier = consent(client, mcp_user)
+        worker = _Worker(lambda: exchange(Client(), code, verifier))
+        with transaction.atomic():
+            MCPRefreshTokenFamily.objects.select_for_update().get()
+            worker.start()
+            worker.join(_WAIT)
+            waited = worker.is_alive()
+        assert worker.finish().status_code == HTTPStatus.OK
+        assert not waited
 
     @pytest.mark.parametrize("check", _CODE_CHECKS)
     def test_logout_between_the_code_checks_refuses_the_exchange(

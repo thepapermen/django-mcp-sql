@@ -31,7 +31,7 @@ from oauthlib.oauth2.rfc6749.errors import AccessDeniedError
 from oauthlib.oauth2.rfc6749.errors import InvalidGrantError
 
 
-class _TokenSourceGoneError(InvalidGrantError):
+class TokenSourceGoneError(InvalidGrantError):
     """`invalid_grant` for a code or refresh token deleted while the request
     runs, with the headers oauthlib puts on the errors it finds itself (DOT
     would answer one raised while saving as text/html)."""
@@ -50,7 +50,7 @@ def _code_may_be_gone(request: Any) -> Iterator[None]:
     try:
         yield
     except get_grant_model().DoesNotExist:
-        raise _TokenSourceGoneError(request=request) from None
+        raise TokenSourceGoneError(request=request) from None
 
 
 class _RefreshTokenReusedError(Exception):
@@ -90,13 +90,13 @@ def _lock_token_source(request: Any, using: str) -> datetime:
             .filter(code=request.code, application=request.client)
         )
         if not code.select_for_update().values_list("pk", flat=True):
-            raise _TokenSourceGoneError(request=request)
+            raise TokenSourceGoneError(request=request)
         return timezone.now()
     presented = request.refresh_token_instance
     families = _live_families().filter(token_family=presented.token_family)
     family = families.select_for_update().first()
     if family is None:
-        raise _TokenSourceGoneError(request=request)
+        raise TokenSourceGoneError(request=request)
     # Concurrent refreshes of one token serialize on the lock above. For the
     # later one DOT would return the tokens the earlier one was issued, which
     # hashed storage no longer has.
@@ -317,7 +317,9 @@ class MCPOAuth2Validator(OAuth2Validator):
         for tokens issued before this check existed. DOT alone would accept
         them forever: it reads `REFRESH_TOKEN_EXPIRE_SECONDS = 0` as "no age
         limit". On: DOT's own checks, then the chain's consent record must
-        exist and be younger than `REFRESH_TOKEN_MAX_AGE_SECONDS`.
+        exist and be younger than `REFRESH_TOKEN_MAX_AGE_SECONDS`, and the user
+        must still be active and entitled to the token's scope. One who is not
+        loses the chain, so that getting access back takes a new consent.
         """
         if not refresh_tokens_enabled():
             return False
@@ -325,10 +327,17 @@ class MCPOAuth2Validator(OAuth2Validator):
             refresh_token, client, request, *args, **kwargs
         ):
             return False
-        family = request.refresh_token_instance.token_family
-        return (
-            family is not None and _live_families().filter(token_family=family).exists()
-        )
+        presented = request.refresh_token_instance
+        family = presented.token_family
+        if family is None or not _live_families().filter(token_family=family).exists():
+            return False
+        scopes = presented.access_token.scope.split()
+        if presented.user.is_active and mcp_sql_settings.entitled_to_scopes(
+            presented.user, scopes
+        ):
+            return True
+        get_refresh_token_model().revoke_family(family)
+        return False
 
     def rotate_refresh_token(self, request):
         """Always rotate, whatever DOT's `ROTATE_REFRESH_TOKEN` says: reuse
@@ -364,7 +373,7 @@ class MCPOAuth2Validator(OAuth2Validator):
                     left = consented_at - _oldest_live_consent()
                     seconds_left = int(left.total_seconds())
                     if seconds_left < 1:  # the cap passed waiting for the lock
-                        raise _TokenSourceGoneError(request=request)
+                        raise TokenSourceGoneError(request=request)
                     token["expires_in"] = min(token["expires_in"], seconds_left)
                 result = super().save_bearer_token(token, request, *args, **kwargs)
                 if exchanging and "refresh_token" in token:
@@ -373,5 +382,5 @@ class MCPOAuth2Validator(OAuth2Validator):
             # What DOT does when the second use arrives a moment later.
             # Outside the transaction above, whose rollback would undo it.
             get_refresh_token_model().revoke_family(presented.token_family)
-            raise _TokenSourceGoneError(request=request) from None
+            raise TokenSourceGoneError(request=request) from None
         return result
