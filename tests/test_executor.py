@@ -273,6 +273,27 @@ class TestExecutorParserRejectAudit:
         assert log.row_count is None
         assert log.user == user
 
+    @pytest.mark.parametrize("step", ["parse_and_validate", "render_checked"])
+    def test_unexpected_parser_error_is_audited_and_raised(
+        self, step, monkeypatch, caplog
+    ):
+        _stub_readonly_connections(monkeypatch)
+        bug = MagicMock(side_effect=RecursionError("too deep"))
+        monkeypatch.setattr(f"mcp_sql.executor.{step}", bug)
+        sql = "SELECT id FROM auth_permission"
+
+        with pytest.raises(RecursionError, match="too deep"):
+            run_query(user=UserFactory(), profile=_DEFAULT_PROFILE, raw_sql=sql)
+
+        log = MCPQueryLog.objects.get()
+        assert log.decision == MCPQueryLog.DECISION_REJECTED
+        assert log.rejection_reason == OutcomeReason.PARSE_ERROR
+        assert (log.raw_sql, log.error) == (
+            sql,
+            "Unexpected error: RecursionError('too deep')",
+        )
+        assert caplog.records[-1].exc_info[0] is RecursionError
+
     def test_disallowed_table_writes_rejected_audit(self, settings):
         user = UserFactory()
 

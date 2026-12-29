@@ -31,6 +31,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   denied functions called as `x.name` where `x` has no such column. `(x).name` with
   a denied name is always refused, even for a real column: `x` may be a column with
   text chosen by the query, and the function would get it. Write `x.name` instead.
+- An unexpected error in the parser now leaves an audit row and an ERROR log entry
+  before it is raised.
 
 ## 0.2.0b1 - 2026-12-29
 

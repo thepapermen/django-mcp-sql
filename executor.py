@@ -108,7 +108,8 @@ def run_query(  # noqa: PLR0911, PLR0913, PLR0915 — linear audited pipeline by
             ban_select_star=cfg["BAN_SELECT_STAR"],
             table_columns=declared_columns(profile),
         )
-    except QueryRejectedError as exc:
+        sql_limit = extract_limit(parsed.ast)
+    except Exception as exc:  # noqa: BLE001 — audited, then raised if unexpected
         return _reject(
             exc,
             user=user,
@@ -124,7 +125,6 @@ def run_query(  # noqa: PLR0911, PLR0913, PLR0915 — linear audited pipeline by
     # to DEFAULT_LIMIT when neither caller-supplied source is set.
     # `limit=0` is the "metadata only" short-circuit; see `docs/architecture.md`
     # "Watch out: limit=0 is a valid metadata-only request".
-    sql_limit = extract_limit(parsed.ast)
     explicit_limits = [n for n in (limit, sql_limit) if n is not None]
     min_explicit_limit = (
         min(explicit_limits) if explicit_limits else limits["DEFAULT_LIMIT"]
@@ -151,7 +151,7 @@ def run_query(  # noqa: PLR0911, PLR0913, PLR0915 — linear audited pipeline by
         return QueryResult(row_count=0, duration_ms=0)
     try:
         wrapped_sql = render_checked(parsed, effective_limit + 1)
-    except QueryRejectedError as exc:
+    except Exception as exc:  # noqa: BLE001 — audited, then raised if unexpected
         return _reject(
             exc,
             user=user,
@@ -319,7 +319,7 @@ def run_query(  # noqa: PLR0911, PLR0913, PLR0915 — linear audited pipeline by
 
 
 def _reject(  # noqa: PLR0913
-    exc: QueryRejectedError,
+    exc: Exception,
     *,
     user: "AbstractBaseUser",
     profile: Profile,
@@ -330,24 +330,32 @@ def _reject(  # noqa: PLR0913
     client_ip: str | None,
     client_redirect: str,
 ) -> QueryResult:
-    """Audit + structure a query the parser refused."""
+    """Audit + structure a query the parser refused. Any other error in the parser
+    is a bug: logged and audited too, then raised."""
+    if isinstance(exc, QueryRejectedError):
+        reason, error = exc.reason, exc.detail
+    else:
+        reason, error = OutcomeReason.PARSE_ERROR, f"Unexpected error: {exc!r}"
+        logger.error("Unexpected error in the MCP SQL parser", exc_info=exc)
     _audit_safely(
         user=user,
         profile=profile.name,
         token_id=token_id,
         decision=MCPQueryLog.DECISION_REJECTED,
-        rejection_reason=exc.reason,
+        rejection_reason=reason,
         raw_sql=raw_sql,
         normalized_sql=normalized_sql,
         started_at=started_at,
         client_ip=client_ip,
         client_redirect=client_redirect,
-        error=exc.detail,
+        error=error,
     )
+    if not isinstance(exc, QueryRejectedError):
+        raise exc
     return QueryResult(
-        rejection_reason=exc.reason,
-        hint=HINTS.get(exc.reason, ""),
-        error=exc.detail,
+        rejection_reason=reason,
+        hint=HINTS.get(reason, ""),
+        error=error,
     )
 
 

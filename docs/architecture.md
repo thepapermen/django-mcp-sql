@@ -794,6 +794,9 @@ The load-bearing invariants and footguns, grouped by layer:
   problem: SYSTEM_SCHEMA before SELECT_STAR, so
   `SELECT * FROM pg_class` attributes to the catalog. Reorder with care —
   `test_parser.TestCheckOrdering` pins the contract.
+- **An unexpected error in the parser is audited, logged and raised.** `run_query`
+  records it as `parse_error` with `Unexpected error: …`, logs the traceback at
+  ERROR, and raises it: a bug must neither run the query nor pass unnoticed.
 - **Row cap is most-restrictive-wins across three sources.** `run_query`'s
   effective row cap is `min(tool_kwarg, sql_LIMIT_N, HARD_LIMIT)`, falling
   back to `DEFAULT_LIMIT` when neither tool kwarg nor SQL LIMIT is set.
