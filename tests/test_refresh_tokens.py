@@ -11,6 +11,8 @@ from http import HTTPStatus
 import pytest
 from django.db import connection
 from django.db import connections
+from django.db.models.query import QuerySet
+from django.db.models.sql import DeleteQuery
 from django.test import Client
 from django.urls import reverse
 from django.utils import timezone
@@ -26,6 +28,7 @@ from mcp_sql.tests.oauth_flow import sign_in
 from oauth2_provider.models import AccessToken
 from oauth2_provider.models import Grant
 from oauth2_provider.models import RefreshToken
+from oauth2_provider.models import clear_expired
 
 CAP = 3600
 
@@ -137,6 +140,15 @@ class TestOn:
         _age(token, CAP + 1)
         assert _refused(refresh(client, token))
 
+    def test_no_access_token_outlives_the_cap(self, client, mcp_user):
+        first = sign_in(client, mcp_user)
+        assert CAP - 5 <= first["expires_in"] <= CAP  # DOT's would be 6 h
+        _age(first["refresh_token"], CAP - 60)
+        second = refresh(client, first["refresh_token"]).json()
+        assert 50 <= second["expires_in"] <= 60
+        row = AccessToken.objects.get(user=mcp_user)
+        assert row.expires <= timezone.now() + timedelta(seconds=60)
+
     def test_one_without_a_consent_record_is_refused(
         self, client, mcp_user, mcp_app, mcp_access_token
     ):
@@ -195,8 +207,8 @@ _WAIT = 15  # seconds, for any single step
 
 class _Worker(threading.Thread):
     """Runs `target` on its own database connection. With `pause_at` (a
-    `MCPOAuth2Validator` method), it stops on entering that method until
-    `go` is set."""
+    method `pausable` patches), it stops on entering that method until `go`
+    is set."""
 
     def __init__(self, target, pause_at: str | None = None) -> None:
         super().__init__(daemon=True)
@@ -227,25 +239,38 @@ class _Worker(threading.Thread):
 
 @pytest.fixture
 def pausable(monkeypatch):
-    def install(name):
-        real = getattr(MCPOAuth2Validator, name)
+    def install(owner, name, applies=lambda self: True):
+        real = getattr(owner, name)
 
         def method(self, *args, **kwargs):
             worker = threading.current_thread()
-            if isinstance(worker, _Worker) and worker.pause_at == name:
+            if (
+                isinstance(worker, _Worker)
+                and worker.pause_at == name
+                and applies(self)
+            ):
                 worker.paused.set()
                 worker.go.wait(_WAIT)
             return real(self, *args, **kwargs)
 
-        monkeypatch.setattr(MCPOAuth2Validator, name, method)
+        monkeypatch.setattr(owner, name, method)
 
-    install("save_bearer_token")  # validated, transaction not yet open
-    install("_create_access_token")  # inside the transaction, source locked
+    install(MCPOAuth2Validator, "confirm_redirect_uri")  # the code was found
+    # Validated, transaction not yet open.
+    install(MCPOAuth2Validator, "save_bearer_token")
+    # Inside the transaction, source locked.
+    install(MCPOAuth2Validator, "_create_access_token")
+    # The logout, about to delete access tokens.
+    install(QuerySet, "delete", lambda qs: qs.model is AccessToken)
+    # `cleartokens`, holding the access token of a spent refresh token.
+    install(DeleteQuery, "delete_batch", lambda query: query.model is RefreshToken)
 
 
-def _wait_for_a_blocked_backend() -> None:
+def _wait_for_a_blocked_backend(*, unless: threading.Event | None = None) -> None:
     deadline = time.monotonic() + _WAIT
     while time.monotonic() < deadline:
+        if unless is not None and unless.is_set():
+            return
         with connection.cursor() as cursor:
             cursor.execute(
                 "SELECT count(*) FROM pg_stat_activity WHERE datname = "
@@ -288,6 +313,62 @@ class TestRaces:
         logout.start()
         _wait_for_a_blocked_backend()
         worker.finish()
+        logout.finish()
+        assert not AccessToken.objects.exists()
+        assert not RefreshToken.objects.exists()
+
+    def test_logout_between_the_code_checks_refuses_the_exchange(
+        self, client, mcp_user
+    ):
+        code, verifier = consent(client, mcp_user)
+        worker = _Worker(
+            lambda: exchange(Client(), code, verifier), "confirm_redirect_uri"
+        )
+        worker.start_and_pause()
+        _logout(mcp_user)
+        assert _refused(worker.finish())
+
+    def test_a_second_refresh_during_the_logout_mints_nothing(
+        self, client, mcp_user, settings
+    ):
+        """The logout waits for one refresh; the next one in the chain starts
+        while it is deleting."""
+        _turn_on(settings)
+        token = sign_in(client, mcp_user)["refresh_token"]
+        first = _Worker(lambda: refresh(Client(), token), "_create_access_token")
+        first.start_and_pause()
+        logout = _Worker(lambda: _logout(mcp_user), "delete")
+        logout.start()
+        _wait_for_a_blocked_backend()
+        token = first.finish().json()["refresh_token"]
+        assert logout.paused.wait(_WAIT)
+        second = _Worker(lambda: refresh(Client(), token), "_create_access_token")
+        second.start()
+        _wait_for_a_blocked_backend(unless=second.paused)
+        logout.go.set()
+        logout.join(0.5)  # finishes here only if `second` holds nothing
+        assert _refused(second.finish())
+        logout.finish()
+        assert not AccessToken.objects.exists()
+        assert not RefreshToken.objects.exists()
+
+    def test_logout_while_cleartokens_runs(self, client, mcp_user, settings):
+        """`cleartokens` deletes a spent refresh token, access token first."""
+        _turn_on(settings)
+        settings.OAUTH2_PROVIDER = {
+            **settings.OAUTH2_PROVIDER,
+            "REFRESH_TOKEN_EXPIRE_SECONDS": CAP,
+        }
+        refresh(client, sign_in(client, mcp_user)["refresh_token"])
+        RefreshToken.objects.filter(revoked__isnull=False).update(
+            revoked=timezone.now() - timedelta(seconds=CAP + 1)
+        )
+        cleaner = _Worker(clear_expired, "delete_batch")
+        cleaner.start_and_pause()
+        logout = _Worker(lambda: _logout(mcp_user))
+        logout.start()
+        _wait_for_a_blocked_backend()
+        cleaner.finish()
         logout.finish()
         assert not AccessToken.objects.exists()
         assert not RefreshToken.objects.exists()

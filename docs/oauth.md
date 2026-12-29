@@ -252,11 +252,12 @@ why the two mitigations above matter.
 
 ### Every client requires consent
 
-Every Application has `skip_authorization=False`, the curated `mcp-sql` row
-included (migration 0014), so every `/o/authorize/` call shows the consent
+The package creates every Application with `skip_authorization=False`, the
+curated `mcp-sql` row included (migration 0014), so every `/o/authorize/` call shows the consent
 page. `MCPAuthorizationView` also overrides `approval_prompt` and
 `OAUTH2_PROVIDER["REQUEST_APPROVAL_PROMPT"]`: with `auto`, DOT would skip the
-page while the user holds an unexpired token for the same client.
+page while the user holds an unexpired token for the same client. A row set
+back to `skip_authorization=True` gets a 403, never a code.
 
 This is the attack chain the consent screen breaks. (The curated client
 needs no registration: its redirect accepts any port on `127.0.0.1`.)
@@ -559,7 +560,8 @@ Three paths by urgency:
 | Urgency | Action | Effect |
 |---|---|---|
 | User-driven | The user logs out of the web app | `user_logged_out` signal deletes the user's MCP-purpose tokens — the canonical `mcp-sql` Application, every DCR-minted `mcp-sql-<token>` client, **and** every settings-declared `mcp-sql-cloud.<name>` client (all covered by `Q(application__name="mcp-sql") \| Q(application__name__startswith="mcp-sql-")`) |
-| Operator, keep cohort | `python manage.py shell -c "from oauth2_provider.models import AccessToken, RefreshToken; [m.objects.filter(user__email='alice@example.com').delete() for m in (RefreshToken, AccessToken)]"` | Outstanding tokens dropped in < 1 s; user can re-OAuth |
+| Operator, keep cohort | `python manage.py shell -c "from oauth2_provider.models import AccessToken, Grant, RefreshToken; [m.objects.filter(user__email='alice@example.com').delete() for m in (Grant, RefreshToken, AccessToken)]"` | Outstanding tokens dropped in < 1 s; user can re-OAuth |
+| Password compromised | Change it, **then** run the snippet above (or have the user log out) | Changing a password revokes no MCP token by itself |
 | Operator, kick out | Remove from `mcp_sql_users` group (admin) | Outstanding tokens still exist in DB but `MCPOAuth2Authentication` re-checks the perm on every request and rejects. Combine with the token-delete shell snippet for a clean state. |
 
 The 6 h hard cap on `access_token` lifetime is the worst-case fallback:
@@ -585,8 +587,14 @@ OAUTH2_PROVIDER = {
 }
 ```
 
-- **The cap runs from the consent**, whatever the number of refreshes. After
-  it the user consents again. It applies to MCP clients only.
+- **The cap runs from the consent** (strictly, from the code exchange that
+  follows it), whatever the number of refreshes. No access token outlives it
+  either; after it the user consents again.
+- **Lowering the cap or turning refresh tokens off is not a revocation**:
+  raising it or turning them on again within the cap makes unexpired chains
+  usable again. To end them, delete the tokens.
+- Password-grant clients of your own in the same project get no refresh
+  tokens, on or off.
 - **Every refresh replaces the refresh token, and a second use of an old one
   revokes that sign-in's tokens**, so a stolen token and the original cannot
   both stay in use. A client that sends the same refresh twice (two at once, or
@@ -602,8 +610,9 @@ OAUTH2_PROVIDER = {
 - **`REFRESH_TOKEN_EXPIRE_SECONDS`** is django-oauth-toolkit's own idle limit,
   for every OAuth client in the project. Set it to the cap: at `0`,
   `cleartokens` never deletes replaced refresh tokens and the table keeps
-  growing; below the cap, a client idle that long after its access token
-  expired must sign in again. Run `python manage.py cleartokens` on a schedule.
+  growing. A lower non-zero value stops the app from booting: `cleartokens`
+  would delete the replaced tokens that reveal a second use. Run
+  `python manage.py cleartokens` on a schedule.
 - Clients that registered while refresh tokens were off may need to be added
   again before they use them.
 

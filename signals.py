@@ -76,9 +76,12 @@ def _revoke_and_audit_on_logout(*, user, client_ip, logged_out_at):
     completed logout.
     """
     # Lazy import keeps `apps.ready()` import-graph small.
-    from oauth2_provider.models import AccessToken
-    from oauth2_provider.models import Grant
-    from oauth2_provider.models import RefreshToken
+    from oauth2_provider.models import get_access_token_model
+    from oauth2_provider.models import get_grant_model
+    from oauth2_provider.models import get_refresh_token_model
+
+    AccessToken = get_access_token_model()  # noqa: N806
+    RefreshToken = get_refresh_token_model()  # noqa: N806
 
     # Match BOTH the curated `mcp-sql` Application (exact name) AND every
     # DCR-minted `mcp-sql-<token>` Application (prefix). The prefix carries
@@ -95,18 +98,21 @@ def _revoke_and_audit_on_logout(*, user, client_ip, logged_out_at):
             # token request in flight holds a lock on its source
             # (`oauth._lock_token_source`), so the first deletes wait for it
             # and the last ones see what it minted; a later one is refused.
-            Grant.objects.using(using).filter(mcp_apps, user=user).delete()
+            get_grant_model().objects.using(using).filter(mcp_apps, user=user).delete()
             refresh = RefreshToken.objects.using(using).filter(mcp_apps, user=user)
             chains = refresh.filter(token_family__isnull=False)
             MCPRefreshTokenFamily.objects.filter(
                 token_family__in=list(chains.values_list("token_family", flat=True))
             ).delete()
-            # Refresh tokens are locked before access tokens are touched, the
-            # order DOT's own revocation takes. Only their rows (`of`): the
-            # query joins the Application.
-            list(refresh.select_for_update(of=("self",)).values_list("pk", flat=True))
-            refresh_deleted, _ = refresh.delete()
+            # DOT locks in two orders: a live refresh token before its access
+            # token (`RefreshToken.revoke`), but the access token before a
+            # spent refresh token (`cleartokens`). Follow both, or Postgres
+            # may abort this transaction as a deadlock and the tokens stay.
+            # `of`: not the Application row the query joins.
+            live = refresh.filter(revoked__isnull=True)
+            list(live.select_for_update(of=("self",)).values_list("pk", flat=True))
             access_deleted, _ = AccessToken.objects.filter(mcp_apps, user=user).delete()
+            refresh_deleted, _ = refresh.delete()
             deleted = refresh_deleted + access_deleted
     except DatabaseError:
         logger.exception("Failed to revoke MCP tokens on logout for user %s", user.pk)

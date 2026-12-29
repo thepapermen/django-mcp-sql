@@ -20,21 +20,19 @@ from mcp_sql.conf import mcp_sql_settings
 from mcp_sql.conf import refresh_tokens_enabled
 from mcp_sql.consts import is_mcp_application_name
 from mcp_sql.models import MCPRefreshTokenFamily
-from oauth2_provider.models import AccessToken
 from oauth2_provider.models import Application
-from oauth2_provider.models import Grant
-from oauth2_provider.models import RefreshToken
+from oauth2_provider.models import get_access_token_model
+from oauth2_provider.models import get_grant_model
+from oauth2_provider.models import get_refresh_token_model
 from oauth2_provider.oauth2_validators import OAuth2Validator
 from oauthlib.oauth2.rfc6749.errors import AccessDeniedError
 from oauthlib.oauth2.rfc6749.errors import InvalidGrantError
 
-# The `grant_type` values oauthlib's authorization-code grant accepts.
-_CODE_EXCHANGE_GRANT_TYPES = frozenset({"authorization_code", "openid"})
-
 
 class _TokenSourceGoneError(InvalidGrantError):
-    """`invalid_grant` raised while saving, with the headers oauthlib puts on
-    the errors it finds itself (DOT would answer this one as text/html)."""
+    """`invalid_grant` for a code or refresh token deleted while the request
+    runs, with the headers oauthlib puts on the errors it finds itself (DOT
+    would answer one raised while saving as text/html)."""
 
     @property
     def headers(self):
@@ -64,8 +62,9 @@ def _live_families() -> Any:
     ).filter(consented_at__gt=_oldest_live_consent())
 
 
-def _lock_token_source(request: Any, using: str) -> None:
-    """Lock what this request mints its tokens from, or refuse it.
+def _lock_token_source(request: Any, using: str) -> datetime:
+    """Lock what this request mints its tokens from, or refuse it; when the
+    consent behind it was given (now, for a code).
 
     Called first in the saving transaction. oauthlib validated the code or
     refresh token before that transaction, and a logout can delete it in
@@ -74,36 +73,41 @@ def _lock_token_source(request: Any, using: str) -> None:
     refused; one already holding the lock makes the logout wait, and so see
     and delete the new tokens too.
     """
-    if request.grant_type in _CODE_EXCHANGE_GRANT_TYPES:
-        code = Grant.objects.using(using).filter(
-            code=request.code, application=request.client
+    if request.grant_type == "authorization_code":
+        code = (
+            get_grant_model()
+            .objects.using(using)
+            .filter(code=request.code, application=request.client)
         )
         if not code.select_for_update().values_list("pk", flat=True):
             raise _TokenSourceGoneError(request=request)
-        return
+        return timezone.now()
     presented = request.refresh_token_instance
-    family = _live_families().filter(token_family=presented.token_family)
-    if not family.select_for_update().values_list("pk", flat=True):
+    families = _live_families().filter(token_family=presented.token_family)
+    family = families.select_for_update().first()
+    if family is None:
         raise _TokenSourceGoneError(request=request)
     # Concurrent refreshes of one token serialize on the lock above. For the
     # later one DOT would return the tokens the earlier one was issued, which
     # hashed storage no longer has.
-    unspent = RefreshToken.objects.using(using).filter(
-        pk=presented.pk, revoked__isnull=True
-    )
+    unspent = get_refresh_token_model().objects.using(using)
+    unspent = unspent.filter(pk=presented.pk, revoked__isnull=True)
     if not unspent.select_for_update().values_list("pk", flat=True):
         raise _RefreshTokenReusedError
+    consented_at: datetime = family.consented_at
+    return consented_at
 
 
-def _record_consent(raw_refresh_token: str, using: str) -> None:
+def _record_consent(raw_refresh_token: str, consented_at: datetime, using: str) -> None:
     """Record when the chain `raw_refresh_token` starts was consented to, and
     prune the records past the cap."""
     checksum = hashlib.sha256(raw_refresh_token.encode("utf-8")).hexdigest()
-    family = RefreshToken.objects.using(using).get(token_checksum=checksum).token_family
+    tokens = get_refresh_token_model().objects.using(using)
+    family = tokens.get(token_checksum=checksum).token_family
     families = MCPRefreshTokenFamily.objects.using(
         router.db_for_write(MCPRefreshTokenFamily)
     )
-    families.create(token_family=family, consented_at=timezone.now())
+    families.create(token_family=family, consented_at=consented_at)
     # `skip_locked`: a row someone else holds is being deleted or used, and
     # waiting for several of them could deadlock with a logout.
     expired = families.filter(consented_at__lte=_oldest_live_consent())
@@ -276,6 +280,16 @@ class MCPOAuth2Validator(OAuth2Validator):
             client_id, code, request, *args, **kwargs
         )
 
+    def confirm_redirect_uri(self, client_id, code, redirect_uri, client, *args, **kw):
+        """Refuse a code a logout deleted since `validate_code` (DOT assumes it
+        is still there: a 500)."""
+        try:
+            return super().confirm_redirect_uri(
+                client_id, code, redirect_uri, client, *args, **kw
+            )
+        except get_grant_model().DoesNotExist:
+            raise _TokenSourceGoneError from None
+
     def validate_refresh_token(self, refresh_token, client, request, *args, **kwargs):
         """Accept a refresh only when refresh tokens are on, and only within
         the chain's hard cap.
@@ -303,19 +317,21 @@ class MCPOAuth2Validator(OAuth2Validator):
         return True
 
     def save_bearer_token(self, token, request, *args, **kwargs):
-        """Issue a refresh token only when they are on, tied to a consent.
+        """Issue a refresh token only when they are on and tied to a consent,
+        and no access token that outlives the chain's hard cap.
 
         `token` is the dict oauthlib serialises as the `/o/token/` response
         after this method, so dropping `refresh_token` from it keeps the
         token out of the response as well as out of the database.
         """
-        if not refresh_tokens_enabled():
+        exchanging = request.grant_type == "authorization_code"
+        from_consent = exchanging or request.grant_type == "refresh_token"
+        if not (from_consent and refresh_tokens_enabled()):
             token.pop("refresh_token", None)
-        exchanging = request.grant_type in _CODE_EXCHANGE_GRANT_TYPES
-        if not exchanging and request.grant_type != "refresh_token":
+        if not from_consent:
             return super().save_bearer_token(token, request, *args, **kwargs)
 
-        using = router.db_for_write(AccessToken)
+        using = router.db_for_write(get_access_token_model())
         presented: Any = getattr(request, "refresh_token_instance", None)
         try:
             # The consent records' transaction is the outer one, so its lock
@@ -324,13 +340,18 @@ class MCPOAuth2Validator(OAuth2Validator):
                 transaction.atomic(using=router.db_for_write(MCPRefreshTokenFamily)),
                 transaction.atomic(using=using),
             ):
-                _lock_token_source(request, using)
+                consented_at = _lock_token_source(request, using)
+                if "refresh_token" in token:
+                    left = consented_at - _oldest_live_consent()
+                    token["expires_in"] = min(
+                        token["expires_in"], int(left.total_seconds())
+                    )
                 result = super().save_bearer_token(token, request, *args, **kwargs)
                 if exchanging and "refresh_token" in token:
-                    _record_consent(token["refresh_token"], using)
+                    _record_consent(token["refresh_token"], consented_at, using)
         except _RefreshTokenReusedError:
             # What DOT does when the second use arrives a moment later.
             # Outside the transaction above, whose rollback would undo it.
-            RefreshToken.revoke_family(presented.token_family)
+            get_refresh_token_model().revoke_family(presented.token_family)
             raise _TokenSourceGoneError(request=request) from None
         return result

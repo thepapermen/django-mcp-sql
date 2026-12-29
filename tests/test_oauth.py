@@ -434,19 +434,39 @@ class TestConsentAlwaysShown:
         assert "allow" in response.content.decode()
         assert not Grant.objects.exists()
 
-    def test_migration_turns_it_on_for_the_curated_client(self, mcp_app):
+    @pytest.mark.parametrize("method", ["get", "head"])
+    def test_a_row_set_to_skip_it_gets_no_code(
+        self, client, mcp_user, mcp_app, mcp_mfa_on, method
+    ):
+        from mcp_sql.tests.oauth_flow import authorize_params
+        from mcp_sql.tests.oauth_flow import pkce_pair
+        from oauth2_provider.models import Grant
+
+        mcp_app.skip_authorization = True
+        mcp_app.save()
+        client.force_login(mcp_user)
+        params = authorize_params(pkce_pair()[1])
+        response = getattr(client, method)(reverse("authorize"), params)
+        assert response.status_code == HTTPStatus.FORBIDDEN
+        assert not Grant.objects.exists()
+
+    def test_migration_turns_it_on_for_mcp_clients_only(self, mcp_app):
         from importlib import import_module
 
         from django.apps import apps
 
         migration = import_module(
-            "mcp_sql.migrations.0014_curated_application_requires_consent"
+            "mcp_sql.migrations.0014_mcp_applications_require_consent"
         )
         mcp_app.skip_authorization = True
         mcp_app.save()
+        for name in ("mcp-sql-registered", "someone-elses"):
+            mcp_app.pk, mcp_app.name, mcp_app.client_id = None, name, name
+            mcp_app.save()
         migration.require_consent(apps, None)
-        mcp_app.refresh_from_db()
-        assert mcp_app.skip_authorization is False
+        assert dict(
+            type(mcp_app).objects.values_list("name", "skip_authorization")
+        ) == {"mcp-sql": False, "mcp-sql-registered": False, "someone-elses": True}
 
 
 @pytest.mark.django_db

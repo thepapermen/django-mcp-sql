@@ -9,6 +9,7 @@ import copy
 import os
 import subprocess
 import sys
+from datetime import timedelta
 
 import pytest
 from django.core.exceptions import ImproperlyConfigured
@@ -294,6 +295,22 @@ class TestRefreshTokens:
         with pytest.raises(ImproperlyConfigured, match="REUSE_PROTECTION"):
             validate_mcp_sql_settings(_REFRESH_ON)
         validate_mcp_sql_settings(BASE_MCP_SQL)  # off needs nothing
+
+    def test_on_needs_spent_tokens_kept_until_the_cap(self, settings):
+        provider = {**settings.OAUTH2_PROVIDER, "REFRESH_TOKEN_REUSE_PROTECTION": True}
+        for value in (1, 3599, timedelta(seconds=3599)):
+            settings.OAUTH2_PROVIDER = {
+                **provider,
+                "REFRESH_TOKEN_EXPIRE_SECONDS": value,
+            }
+            with pytest.raises(ImproperlyConfigured, match="EXPIRE_SECONDS"):
+                validate_mcp_sql_settings(_REFRESH_ON)
+        for value in (0, None, 3600, timedelta(hours=1)):
+            settings.OAUTH2_PROVIDER = {
+                **provider,
+                "REFRESH_TOKEN_EXPIRE_SECONDS": value,
+            }
+            validate_mcp_sql_settings(_REFRESH_ON)
 
     def test_on_needs_no_grace_period(self, settings):
         provider = {**settings.OAUTH2_PROVIDER, "REFRESH_TOKEN_REUSE_PROTECTION": True}

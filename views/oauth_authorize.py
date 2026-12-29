@@ -156,3 +156,13 @@ class MCPAuthorizationView(AuthorizationView):
             )
             raise PermissionDenied(msg)
         return None
+
+    def create_authorization_response(self, request, scopes, credentials, allow):
+        """Issue a code only for a submitted consent page. DOT would also do it
+        on the GET for an Application row with `skip_authorization=True`."""
+        if request.method != "POST":
+            msg = "This OAuth client must have skip_authorization=False."
+            raise PermissionDenied(msg)
+        return super().create_authorization_response(
+            request, scopes, credentials, allow
+        )
