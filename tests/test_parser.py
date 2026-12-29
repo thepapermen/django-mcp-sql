@@ -1,6 +1,9 @@
+# ruff: noqa: S608 — every query is built from this module's constants
 """The query gate, without a database: what it refuses and why, what it lets
-through, and the text it sends. `test_sql_functional_corpus.py` runs ~930 valid
+through, and the text it sends. `test_sql_corpus.py` runs ~930 valid
 queries through it on a real PostgreSQL."""
+
+from time import process_time
 
 import pytest
 from mcp_sql.parser import DENIED_FUNCTIONS_EXACT
@@ -170,7 +173,7 @@ REFUSED = {
         "SELECT x.pg_x FROM auth_permission AS x(a)",
         "SELECT s.pg_sleep FROM (SELECT 1 AS pg_sleep) s(a)",
         'SELECT s.pg_sleep FROM (SELECT 1 AS "Pg_Sleep") s',
-        "SELECT s.pg_sleep FROM (SELECT 1 AS pg_sleep, * FROM auth_group) s",
+        "SELECT (s).pg_sleep FROM (SELECT 1 AS pg_sleep, * FROM auth_group) s",
         "SELECT p.current_setting FROM auth_permission p",
         # `x` is a column here, so `(x).f` is not a field of the row `x`.
         "SELECT (x).current_setting "
@@ -179,6 +182,11 @@ REFUSED = {
         "(SELECT 1 AS current_setting) text",
         "SELECT (xmin).pg_sleep FROM auth_permission, (SELECT 1 AS pg_sleep) xmin",
         "SELECT (s).pg_sleep FROM auth_group AS g(a), (SELECT 1 AS pg_sleep) s",
+        "SELECT (s).current_setting FROM (SELECT 'server_version'::text AS s), "
+        "(SELECT 1 AS current_setting) s",
+        "SELECT (SELECT public.g.pg_typeof FROM (SELECT 1 AS pg_typeof) g) "
+        "FROM auth_group g",
+        "SELECT x.pg_x FROM auth_group JOIN auth_permission USING (id) AS x",
         "SELECT (SELECT (s).current_setting FROM (SELECT 1 AS current_setting) s) "
         "FROM (SELECT 'server_version'::text AS s) o",
         "SELECT (WITH c AS (SELECT (s).current_setting "
@@ -208,6 +216,8 @@ REFUSED = {
         'SELECT public.auth_group."concat" FROM auth_group',
         "SELECT id FROM auth_group g WHERE g.to_json::text LIKE 'x'",
         'SELECT s.to_jsonb FROM auth_permission AS s("To_Jsonb")',
+        "SELECT (SELECT public.auth_group.to_jsonb "
+        "FROM (SELECT 1 AS to_jsonb) auth_group) FROM auth_group",
     ],
 }
 ACCEPTED = [
@@ -251,6 +261,8 @@ ACCEPTED = [
     "WITH q(pg_x) AS (SELECT 1) SELECT q.pg_x FROM q",
     "SELECT (s).pg_sleep, s.pg_sleep FROM (SELECT 1 AS pg_sleep) s",
     "SELECT copy.a FROM (SELECT 1) AS copy(a)",
+    "SELECT public.auth_permission.pg_x FROM auth_permission",
+    "SELECT q.pg_x FROM (SELECT " + "(SELECT " * 600 + "1 AS pg_x" + ")" * 600 + ") q",
     'SELECT "user" FROM (SELECT 1 AS "user") s',
 ]
 
@@ -265,7 +277,7 @@ def test_refused(reason, sql):
 @pytest.mark.parametrize("name", sorted(DENIED_FUNCTIONS_EXACT - {"user"}))
 @pytest.mark.parametrize("call", ['"{}"(id, 1)', 'pg_catalog."{}"()'])
 def test_denied_function(name, call):
-    sql = f"SELECT {call.format(name)} FROM auth_group"  # noqa: S608
+    sql = f"SELECT {call.format(name)} FROM auth_group"
     assert gate(sql) == (OutcomeReason.DISALLOWED_FUNCTION, None)
 
 
@@ -278,7 +290,7 @@ def test_denied_set_returning_function(name):
 def test_accepted_and_sent_as_written(sql):
     reason, sent = gate(sql)
     assert reason is None
-    body = sent.removeprefix("SELECT * FROM (\n")
+    body = sent.removeprefix("SELECT * FROM (")
     body = body.removesuffix("\n) AS mcp_sql_query LIMIT 11")
     assert body
     assert body in sql
@@ -312,8 +324,35 @@ class TestCheckOrdering:
 def test_select_star_can_be_allowed():
     sql = "SELECT * FROM auth_permission t WHERE t.to_json IS NULL"
     assert gate(sql, ban=False)[0] is None
-    sql = "SELECT * FROM auth_permission t WHERE t.pg_typeof IS NULL"
-    assert gate(sql, ban=False)[0] == OutcomeReason.DISALLOWED_FUNCTION
+    for sql in (
+        "SELECT * FROM auth_permission t WHERE t.pg_typeof IS NULL",
+        # `c` is a column of `s`, which the star hides.
+        "SELECT (c).current_setting FROM (SELECT (z).* FROM (SELECT 1, "
+        "'server_version'::text AS c) z) s(a), (SELECT 1 AS current_setting) c",
+    ):
+        assert gate(sql, ban=False)[0] == OutcomeReason.DISALLOWED_FUNCTION
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT {} FROM (SELECT {}) q".format("q.a," * 9_000 + "1", "1," * 9_000 + "1"),
+        "SELECT {} FROM {}".format("z.a," * 9_000 + "1", "auth_group," * 9_000 + "q"),
+        "WITH {} SELECT {}".format(
+            ",".join(f"a{i} AS (SELECT 1)" for i in range(9_000)), "(SELECT 1 FROM a0)"
+        ),
+        "WITH c AS (SELECT {}) SELECT 1 FROM {}".format(
+            ",".join(f"1 AS a{i}" for i in range(9_000)),
+            ",".join(f"c AS c{i}" for i in range(9_000)),
+        ),
+    ],
+    ids=["columns", "tables", "ctes", "cte-references"],
+)
+def test_cost_grows_with_the_length_only(sql):
+    """Each of these took a time or memory quadratic in its length."""
+    start = process_time()
+    gate(sql)
+    assert process_time() - start < 10
 
 
 def test_unknown_columns_make_a_call():
@@ -324,7 +363,7 @@ def test_unknown_columns_make_a_call():
 def test_names_are_cut_as_postgres_cuts_them():
     table, column = "é" * 40, "pg_" + "x" * 80
     parsed = parse_and_validate(
-        f'SELECT t.{column} FROM "{table}" t',  # noqa: S608
+        f'SELECT t.{column} FROM "{table}" t',
         allowed_tables={table},
         table_columns={table: {column}},
     )
@@ -362,7 +401,7 @@ def test_text_that_reads_otherwise_once_wrapped_is_refused():
         ("LIMIT -1", None),
         ("LIMIT 2 + 3", None),
         ("LIMIT '7'", None),
-        ("LIMIT 99999999999", None),
+        ("LIMIT 99999999999", 2**31),
     ],
 )
 def test_extract_limit(limit, expected):

@@ -275,7 +275,7 @@ exclude_lines = [
 # mypy cannot import under the real `mcp_sql` name. `make typecheck` (and
 # CI's `typecheck` job) create a throwaway `.mypy-pkg/mcp_sql -> ..` symlink
 # on `mypy_path`, then run `mypy -p mcp_sql`; the `.mypy-pkg/` dir is
-# gitignored. the untyped deps (mcp,
+# gitignored. The untyped deps (mcp,
 # a2wsgi, oauth2_provider) are silenced by `ignore_missing_imports`.
 python_version = "3.11"
 plugins = ["mypy_django_plugin.main", "mypy_drf_plugin.main"]

@@ -223,8 +223,8 @@ the tripwire alerts, it does not block. Revisit only if abuse patterns appear.
 
 `parser.py` reads SQL with [postgast](https://github.com/eddieland/postgast), a
 binding of [libpg_query](https://github.com/pganalyze/libpg_query): PostgreSQL
-18's own scanner and grammar, compiled as a C library. The gate therefore sees
-the tree the server would build, not another project's idea of it.
+18's own scanner and grammar, compiled as a C library: the gate decides on
+PostgreSQL's reading of the query, not on another project's.
 
 - **The query is never rewritten.** What runs is the agent's text as written,
   inside `SELECT * FROM (…) AS mcp_sql_query LIMIT n`. That text is parsed again
@@ -233,8 +233,9 @@ the tree the server would build, not another project's idea of it.
   sets `standard_conforming_strings = on`. Off, the server would read `\'` as a
   quote inside the string and run what follows as SQL.
 - **`x.name` can be a call.** PostgreSQL reads it as `name(x)` when `x` has no
-  column `name`. A denied name is let through only if `x` surely has that column:
-  from the query itself, or from the model's fields.
+  column `name`. A denied name is let through only if `x` surely has that column
+  (from the query itself, or from the model's fields), or if the function cannot
+  take `x` as its only argument (`version`, `has_*`).
 - **An unqualified table is the one in `public`.** With a `db_table` in another
   schema (`analytics"."widget`), queries must name the schema. With tables found
   through a `search_path`, only the unqualified name is accepted.
@@ -243,7 +244,8 @@ the tree the server would build, not another project's idea of it.
   the module lifts it through a private protobuf call, **for the whole process**.
   Should that call disappear, such queries get a `parse_error`. Before 7.34,
   protobuf crashes on deep input when the thread's stack is small: hence the floor.
-- **A server newer than PostgreSQL 18** may know syntax the gate refuses.
+- **Other server versions read a few texts differently.** A newer one may know
+  syntax the gate refuses; PostgreSQL 14 reads `1_000` as `1 AS _000`.
 
 Why postgast 0.5, and not:
 
@@ -950,7 +952,7 @@ The load-bearing invariants and footguns, grouped by layer:
   the cap rejects). Tune either knob without touching the other:
   `MCP_REQUEST_BODY_MAX_BYTES` (`auth.py`) and `OAUTH_REQUEST_BODY_MAX_BYTES`
   (`decorators.py`). Note the `/mcp/sql/` cap doubles as the only bound on
-  parser *input* size — it parses in-worker, before the DB
+  parser *input* size — SQL is parsed in-worker, before the DB
   `statement_timeout` — so it is the knob to revisit if adversarial large
   queries ever warrant a parse-time guard.
 - **CSRF is exempt; CORS is default-deny.** Bearer-token auth, not
