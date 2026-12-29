@@ -729,7 +729,7 @@ The load-bearing invariants and footguns, grouped by layer:
   consumer's `ATOMIC_REQUESTS` transaction, DRF's exception handler
   (`set_rollback`) rolls the request transaction back when it turns an
   `AuthenticationFailed` into the 401 — and with it the gate's
-  `MCPAuthRejectionLog` row (up to 0.1.0b5 the denial trail stayed empty for
+  `MCPAuthRejectionLog` row (up to 0.1.0b6 the denial trail stayed empty for
   every consumer with `ATOMIC_REQUESTS=True`). Nothing else writes on the
   request thread: the tools and the executor run on pool threads in
   autocommit. Pinned by
