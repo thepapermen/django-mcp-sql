@@ -154,6 +154,14 @@ Also known:
   working authorization code.
 - A password change does not revoke access or refresh tokens. See
   `docs/oauth.md` → "Revoking access".
+- With refresh tokens on: a user removed and added back continues an old sign-in
+  if no client tried to refresh it in between. Two refreshes sent at once with
+  the same token end that sign-in. If `cleartokens` runs on a schedule, a stolen
+  refresh token is only noticed within `REFRESH_TOKEN_EXPIRE_SECONDS`.
+- The read-only transaction covers tables and sequences. A function can still
+  act outside it (for example through `dblink`), send a `NOTIFY` and, before
+  PostgreSQL 16, write large objects.
+- The logout guarantee assumes PostgreSQL's default READ COMMITTED isolation.
 
 ## 0.1.0b6 - 2026-11-09
 
