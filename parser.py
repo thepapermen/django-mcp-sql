@@ -155,6 +155,29 @@ DENIED_SRF_FUNCTIONS: frozenset[str] = frozenset(
         "jsonb_populate_recordset",
     }
 )
+# Built-ins that return the whole row when written `alias.name`, which PostgreSQL
+# reads as `name(alias)`. Left out, as ordinary column names: `name`, and `min` /
+# `max` (PostgreSQL 18).
+WHOLE_ROW_FUNCTIONS: frozenset[str] = frozenset(
+    {
+        "any_value",
+        "array_agg",
+        "concat",
+        "json_agg",
+        "json_agg_strict",
+        "json_build_array",
+        "jsonb_agg",
+        "jsonb_agg_strict",
+        "jsonb_build_array",
+        "quote_literal",
+        "quote_nullable",
+        "record_out",
+        "record_send",
+        "row_to_json",
+        "to_json",
+        "to_jsonb",
+    }
+)
 _ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 
 SYSTEM_SCHEMAS: frozenset[str] = frozenset({"pg_catalog", "information_schema"})
@@ -262,6 +285,7 @@ def parse_and_validate(
     if ban_select_star:
         _check_no_select_star(ast)
         _check_no_whole_row_refs(ast)
+        _check_no_whole_row_calls(ast)
 
     normalized_sql = _to_sql(ast, normalize=True)
     return ParsedQuery(
@@ -516,6 +540,32 @@ def _check_no_whole_row_refs(ast: exp.Query) -> None:
                     raise QueryRejectedError(OutcomeReason.SELECT_STAR, msg)
 
 
+def _check_no_whole_row_calls(ast: exp.Query) -> None:
+    """Reject `t.to_jsonb`: with no such column it is `to_jsonb(t)`."""
+    for alias, name in _names_on_real_tables(ast):
+        if name in WHOLE_ROW_FUNCTIONS:
+            msg = (
+                f"'{alias}.{name}' calls {name}() on the whole row; enumerate "
+                "columns explicitly"
+            )
+            raise QueryRejectedError(OutcomeReason.SELECT_STAR, msg)
+
+
+def _names_on_real_tables(ast: exp.Query) -> list[tuple[str, str]]:
+    """Every `alias.name` as `(alias, name)`, where the alias is a table and not
+    a subquery or CTE: those may name an output column after a function."""
+    tables = {
+        table.alias_or_name.lower()
+        for table in ast.find_all(exp.Table)
+        if not _resolves_to_cte(table)
+    }
+    return [
+        (col.table, col.name.lower())
+        for col in ast.find_all(exp.Column)
+        if col.table.lower() in tables
+    ]
+
+
 def _check_no_denied_functions(ast: exp.Query) -> None:
     """Walk every function-call node and reject anything on the deny list.
 
@@ -535,7 +585,12 @@ def _check_no_denied_functions(ast: exp.Query) -> None:
     PostgreSQL also reads `(value).name` as the call `name(value)`. sqlglot
     has a `Dot` for it, not a `Func`, so those names are checked as well. A
     type name with its schema (`x::public.has_flag`) is a `Dot` too, not a call.
+    `alias.name` can be a call as well, but usually is a column (`t.version`), so
+    only `pg_*` is refused there.
     """
+    for _, name in _names_on_real_tables(ast):
+        if name.startswith("pg_"):
+            _check_function_name(name)
     for dot in ast.find_all(exp.Dot):
         if isinstance(dot.expression, exp.Identifier) and not isinstance(
             dot.parent, exp.DataType

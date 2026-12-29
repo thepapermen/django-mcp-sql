@@ -45,8 +45,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   `database_to_xml*`, `crosstab` / `crosstabN` / `crosstab_*`, `connectby` and
   `xpath_table`.
 - The deny list also covers a function called on a value in parentheses,
-  `(value).name`, which PostgreSQL reads as `name(value)`. It does not cover
-  `alias.name`.
+  `(value).name`, which PostgreSQL reads as `name(value)`.
+- The `SELECT *` ban also covers built-in functions that return the whole row when
+  written `alias.name`, such as `t.to_jsonb`. `alias.pg_*` is refused too.
 - A table named with its schema, one read inside a `WITH` query of the same name,
   and one whose quoted name differs only in case are no longer taken for that
   `WITH` query, so the table whitelist applies to them.

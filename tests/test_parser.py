@@ -934,6 +934,36 @@ class TestRenderChecked:
             self._render(f"SELECT {call} FROM widget w")  # noqa: S608
         assert exc.value.reason == OutcomeReason.DISALLOWED_FUNCTION
 
+    @pytest.mark.parametrize(
+        "sql, reason",
+        [
+            ("SELECT w.to_jsonb FROM widget w", OutcomeReason.SELECT_STAR),
+            ("SELECT widget.ROW_TO_JSON FROM widget", OutcomeReason.SELECT_STAR),
+            ('SELECT public.widget."concat" FROM widget', OutcomeReason.SELECT_STAR),
+            (
+                "SELECT id FROM widget w WHERE w.to_json::text LIKE 'x'",
+                OutcomeReason.SELECT_STAR,
+            ),
+            ("SELECT w.pg_typeof FROM widget w", OutcomeReason.DISALLOWED_FUNCTION),
+        ],
+    )
+    def test_function_called_on_a_table_alias_is_rejected(self, sql, reason):
+        """PostgreSQL reads `w.f` as `f(w)` when `w` has no column `f`."""
+        with pytest.raises(QueryRejectedError) as exc:
+            self._render(sql)
+        assert exc.value.reason == reason
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "SELECT w.version, w.has_token, w.name, w.count FROM widget w",
+            "SELECT q.array_agg FROM (SELECT array_agg(id) FROM widget) q",
+            "WITH q AS (SELECT array_agg(id) FROM widget) SELECT q.array_agg FROM q",
+        ],
+    )
+    def test_column_named_like_a_function_is_allowed(self, sql):
+        assert self._render(sql)
+
     def test_field_of_a_composite_value_is_allowed(self):
         assert self._render("SELECT (w.address).city, w.version FROM widget w")
 
