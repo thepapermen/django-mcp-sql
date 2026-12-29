@@ -32,6 +32,7 @@ def patched_grants():
         patch("mcp_sql.grants.has_role_membership") as has_membership,
         patch("mcp_sql.grants.declared_tables") as declared_tables,
         patch("mcp_sql.grants.granted_tables") as granted_tables,
+        patch("mcp_sql.grants.granted_columns", return_value={}),
         patch("mcp_sql.grants.connection") as connection,
     ):
         role_exists.return_value = True
@@ -103,7 +104,10 @@ class TestReconcileGrantsStrict:
         patched_grants["declared_tables"].return_value = {
             "auth.Permission": "auth_permission",
         }
-        patched_grants["granted_tables"].return_value = {"orphaned_table"}
+        patched_grants["granted_tables"].side_effect = [
+            {"orphaned_table"},
+            {"auth_permission"},  # re-read after the apply
+        ]
         result = reconcile_grants(strict=True, apply=True)
         assert result.granted == ["auth_permission"]
         assert result.revoked == ["orphaned_table"]
@@ -156,7 +160,7 @@ class TestReconcileGrantsLenient:
         patched_grants["declared_tables"].return_value = {
             "auth.Permission": "auth_permission",
         }
-        patched_grants["granted_tables"].return_value = set()
+        patched_grants["granted_tables"].side_effect = [set(), {"auth_permission"}]
         result = reconcile_grants(strict=False, apply=True)
         assert result.granted == ["auth_permission"]
         assert not result.skipped_reason

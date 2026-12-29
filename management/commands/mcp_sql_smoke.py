@@ -9,17 +9,18 @@ from django.db import transaction
 from mcp_sql import grants
 from mcp_sql.conf import Profile
 from mcp_sql.conf import mcp_sql_settings
+from mcp_sql.executor import PG_INSUFFICIENT_PRIVILEGE_SQLSTATE
 from mcp_sql.executor import ExecutorMisconfiguredError
 from mcp_sql.executor import pgcode
 from mcp_sql.executor import run_query
+from mcp_sql.executor import verify_column_rights
 from mcp_sql.session import enter_readonly_session
 from mcp_sql.session import session_drift
 
 # PG SQLSTATEs we expect when the readonly guard or grants reject a write.
 PGCODE_READ_ONLY_SQL_TRANSACTION = "25006"
-PGCODE_INSUFFICIENT_PRIVILEGE = "42501"
 EXPECTED_REJECTION_PGCODES = frozenset(
-    {PGCODE_READ_ONLY_SQL_TRANSACTION, PGCODE_INSUFFICIENT_PRIVILEGE}
+    {PGCODE_READ_ONLY_SQL_TRANSACTION, PG_INSUFFICIENT_PRIVILEGE_SQLSTATE}
 )
 AUDIT_TABLE = "mcp_sql_mcpquerylog"
 
@@ -199,6 +200,11 @@ class Command(BaseCommand):
                     "with sql/role_setup.sql; review session.EXPECTED_SESSION_GUCS."
                 )
                 raise CommandError(msg)
+            try:
+                verify_column_rights(cur, profile)
+            except grants.GrantsReconcileError as exc:
+                msg = f"run_query refuses every query of this profile: {exc}"
+                raise CommandError(msg) from exc
             cur.execute("SELECT 1")
             assert cur.fetchone() == (1,)
             cur.execute(f'SELECT 1 FROM "{table}" LIMIT 1')  # noqa: S608
@@ -224,7 +230,7 @@ class Command(BaseCommand):
                 transaction.set_rollback(True, using=mcp_sql_settings.DB_ALIAS)
         except DatabaseError as exc:
             code = pgcode(exc)
-            if code == PGCODE_INSUFFICIENT_PRIVILEGE:
+            if code == PG_INSUFFICIENT_PRIVILEGE_SQLSTATE:
                 self.stdout.write(
                     self.style.SUCCESS(
                         f"Audit table {AUDIT_TABLE} unreadable (pgcode=42501) — "

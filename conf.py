@@ -22,7 +22,9 @@ Cached values flush on `setting_changed` so `pytest-django`'s
 from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Mapping
+from collections.abc import Sequence
 from dataclasses import dataclass
+from dataclasses import field
 from enum import Enum
 from typing import TYPE_CHECKING
 from typing import Any
@@ -44,7 +46,10 @@ class Profile:
     Built by `MCPSQLSettings.profiles()` from each `MCP_SQL["PROFILES"]`
     entry. `session_context` is the optional per-profile dormant hook
     (`callable(user, profile) -> Mapping[str, str] | None`), already
-    resolved from its dotted path (or `None`).
+    resolved from its dotted path (or `None`). `allowed_models` holds the
+    model names only; `column_rules` maps the names of the restricted ones to
+    their `{"fields": [...]}` / `{"exclude": [...]}`, which
+    `grants.readable_columns` resolves to database columns.
     """
 
     name: str
@@ -53,6 +58,9 @@ class Profile:
     group_name: str
     allowed_models: tuple[str, ...]
     session_context: Callable[..., Mapping[str, str] | None] | None = None
+    column_rules: Mapping[str, Mapping[str, Sequence[str]]] = field(
+        default_factory=dict, hash=False
+    )
 
 
 @dataclass(frozen=True)
@@ -256,7 +264,11 @@ DEFAULTS: dict[str, Any] = {
     #                         distinct codenames — see `resolve_profile`).
     #   GROUP_NAME          — Django Group carrying that permission; admins
     #                         add users to it to confer the tier.
-    #   ALLOWED_MODELS      — this tier's `app_label.ModelName` whitelist.
+    #   ALLOWED_MODELS      — this tier's `app_label.ModelName` whitelist. An
+    #                         entry may restrict columns by Django field name:
+    #                         `("app.Model", {"fields": ["id", "name"]})`, or
+    #                         (not recommended) `{"exclude": [...]}`.
+    #                         See `docs/architecture.md` "Column rights".
     #   SESSION_CONTEXT     — OPTIONAL dotted path to
     #                         `callable(user, profile) -> Mapping[str, str]
     #                         | None`; default None (dormant). Import-
@@ -403,13 +415,18 @@ class MCPSQLSettings:
         built: dict[str, Profile] = {}
         for name, entry in raw.items():
             ctx = entry.get("SESSION_CONTEXT")
+            models = [
+                (item, None) if isinstance(item, str) else item
+                for item in entry["ALLOWED_MODELS"]
+            ]
             built[name] = Profile(
                 name=name,
                 role=entry["ROLE"],
                 codename=entry["PERMISSION_CODENAME"],
                 group_name=entry["GROUP_NAME"],
-                allowed_models=tuple(entry["ALLOWED_MODELS"]),
+                allowed_models=tuple(model for model, _ in models),
                 session_context=import_string(ctx) if ctx else None,
+                column_rules={model: rule for model, rule in models if rule},
             )
         self._profiles = built
         return built

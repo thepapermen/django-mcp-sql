@@ -5,11 +5,12 @@ TypedDict pins the structural shape; the function below adds the few
 cross-field invariants Pydantic can't express on its own (positive
 numerics, `DEFAULT_LIMIT <= HARD_LIMIT`, per-profile non-empty + unique
 ROLE / PERMISSION_CODENAME / GROUP_NAME, and the `app_label.ModelName`
-regex on each profile's `ALLOWED_MODELS` entry).
+regex and the column-rule shape on each profile's `ALLOWED_MODELS` entry).
 
 `ALLOWED_MODELS` entries are checked only for SHAPE here — the actual
-model-existence resolution via `apps.get_model(entry)` is deferred to
-runtime (`grants.declared_tables`, executor pipeline, etc.) so an
+model-existence resolution via `apps.get_model(entry)` (and of the field
+names in a column rule) is deferred to runtime (`grants.declared_tables`,
+`grants.readable_columns`, executor pipeline, etc.) so an
 optional / not-yet-installed app does not crash boot.
 
 The keys carrying in-package defaults in `mcp_sql.conf.DEFAULTS`
@@ -20,6 +21,7 @@ does not require them.
 
 import re
 import sys
+from collections.abc import Iterable
 from collections.abc import Mapping
 from typing import Any
 from urllib.parse import unquote
@@ -59,7 +61,8 @@ class ProfileEntry(TypedDict):
     ROLE: str
     PERMISSION_CODENAME: str
     GROUP_NAME: str
-    ALLOWED_MODELS: list[str]
+    # Shape-checked by `_validate_model_entry`, whose errors name the entry.
+    ALLOWED_MODELS: list[Any]
     # Optional dormant per-row-context hook: dotted path to
     # `callable(user, profile) -> Mapping[str, str] | None`. Default None.
     SESSION_CONTEXT: NotRequired[str | None]
@@ -185,6 +188,55 @@ _RESERVED_CODENAMES = frozenset(
 )
 
 
+def _validate_model_entry(where: str, entry: Any) -> str:
+    """Shape-check one ALLOWED_MODELS entry; return its model reference."""
+    if isinstance(entry, str):
+        model_ref, rule = entry, None
+    elif isinstance(entry, (tuple, list)) and len(entry) == 2:  # noqa: PLR2004
+        model_ref, rule = entry
+        if not isinstance(rule, Mapping) or list(rule) not in (["fields"], ["exclude"]):
+            msg = (
+                f"{where} entry {entry!r} must have exactly one of 'fields' or "
+                f"'exclude', as in "
+                f"('app_label.ModelName', {{'fields': ['id', 'name']}})"
+            )
+            raise ImproperlyConfigured(msg)
+        ((option, names),) = rule.items()
+        if (
+            not isinstance(names, (list, tuple))
+            or not names
+            or not all(isinstance(n, str) and n for n in names)
+        ):
+            msg = (
+                f"{where} entry {entry!r}: {option!r} must be a non-empty list "
+                f"of field names"
+            )
+            raise ImproperlyConfigured(msg)
+    else:
+        msg = (
+            f"{where} entry {entry!r} must be 'app_label.ModelName' or "
+            f"('app_label.ModelName', {{'fields' or 'exclude': [...]}})"
+        )
+        raise ImproperlyConfigured(msg)
+    if not isinstance(model_ref, str) or not _MCP_SQL_MODEL_REF_RE.fullmatch(model_ref):
+        msg = f"{where} entry {model_ref!r} must match 'app_label.ModelName'"
+        raise ImproperlyConfigured(msg)
+    return model_ref
+
+
+def _validate_allowed_models(name: str, entries: Iterable[Any]) -> None:
+    """Every entry well-formed, no model twice. Compared case-insensitively, as
+    `apps.get_model` resolves the name."""
+    where = f"MCP_SQL.PROFILES[{name!r}].ALLOWED_MODELS"
+    seen: set[str] = set()
+    for entry in entries:
+        model_ref = _validate_model_entry(where, entry)
+        if model_ref.lower() in seen:
+            msg = f"{where} lists {model_ref!r} more than once"
+            raise ImproperlyConfigured(msg)
+        seen.add(model_ref.lower())
+
+
 def _validate_profile_entry(name: str, entry: Mapping[str, Any]) -> None:
     """Per-profile field checks (cross-profile uniqueness lives in the caller)."""
     # ROLE is interpolated unquoted into `SET LOCAL ROLE`; require it to be
@@ -221,13 +273,7 @@ def _validate_profile_entry(name: str, entry: Mapping[str, Any]) -> None:
                 f"does not import: {exc}"
             )
             raise ImproperlyConfigured(msg) from exc
-    for model_entry in entry["ALLOWED_MODELS"]:
-        if not _MCP_SQL_MODEL_REF_RE.fullmatch(model_entry):
-            msg = (
-                f"MCP_SQL.PROFILES[{name!r}].ALLOWED_MODELS entry "
-                f"{model_entry!r} must match 'app_label.ModelName'"
-            )
-            raise ImproperlyConfigured(msg)
+    _validate_allowed_models(name, entry["ALLOWED_MODELS"])
 
 
 def _validate_profiles(profiles: Mapping[str, Mapping[str, Any]]) -> None:
