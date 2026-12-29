@@ -4,8 +4,10 @@ parameterized + namespace-checked when set (TIC-585)."""
 from unittest.mock import MagicMock
 
 import pytest
+from django.db import DatabaseError
 from django.db import connection
 from django.db import transaction
+from mcp_sql.executor import pgcode
 from mcp_sql.session import EXPECTED_SESSION_GUCS
 from mcp_sql.session import enter_readonly_session
 from mcp_sql.session import session_drift
@@ -114,3 +116,52 @@ class TestSessionDrift:
         expected = EXPECTED_SESSION_GUCS["statement_timeout"]
         assert drift["statement_timeout"] == (expected, "99s")
         assert "current_user" not in drift
+
+
+@pytest.mark.django_db
+class TestReadOnlyTransaction:
+    """Against a real server: a `SECURITY DEFINER` function writes with its
+    owner's rights, so only the read-only transaction stops it."""
+
+    @pytest.fixture(autouse=True)
+    def _writing_functions(self):
+        with connection.cursor() as cur:
+            cur.execute("CREATE TABLE ro_probe (n int)")
+            cur.execute(
+                "CREATE FUNCTION ro_write() RETURNS int LANGUAGE sql SECURITY "
+                "DEFINER AS 'INSERT INTO ro_probe VALUES (1) RETURNING n'"
+            )
+            cur.execute(
+                "CREATE FUNCTION ro_unlock() RETURNS int LANGUAGE plpgsql SECURITY "
+                "DEFINER AS $$ BEGIN "
+                "PERFORM set_config('transaction_read_only', 'off', true); "
+                "INSERT INTO ro_probe VALUES (2); RETURN 2; END $$"
+            )
+
+    @staticmethod
+    def _run_as_mcp(query):
+        with transaction.atomic(), connection.cursor() as cur:
+            enter_readonly_session(cur, role=_ROLE)
+            cur.execute(query)
+
+    @pytest.mark.parametrize(
+        ("query", "code"),
+        [
+            ("SELECT ro_write()", "25006"),  # read_only_sql_transaction
+            ("SELECT ro_unlock()", "25001"),  # cannot be turned off any more
+        ],
+    )
+    def test_a_security_definer_function_cannot_write(self, query, code):
+        with pytest.raises(DatabaseError) as caught:
+            self._run_as_mcp(query)
+        assert pgcode(caught.value) == code
+        with connection.cursor() as cur:
+            cur.execute("SELECT count(*) FROM ro_probe")
+            assert cur.fetchone() == (0,)
+
+    def test_drift_reports_a_read_write_transaction(self):
+        with transaction.atomic(), connection.cursor() as cur:
+            cur.execute(f"SET LOCAL ROLE {_ROLE}")
+            for name, value in EXPECTED_SESSION_GUCS.items():
+                cur.execute(f"SET LOCAL {name} = '{value}'")
+            assert session_drift(cur, _ROLE) == {"transaction_read_only": ("on", "off")}

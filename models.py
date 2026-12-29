@@ -198,3 +198,26 @@ class MCPAuthRejectionLog(models.Model):
         return (
             f"#{self.pk} {self.reason} user={who} {self.started_at:%Y-%m-%d %H:%M:%S}"
         )
+
+
+class MCPRefreshTokenFamily(models.Model):
+    """When the consent behind a refresh-token chain was given.
+
+    Used only when `MCP_SQL["REFRESH_TOKEN_MAX_AGE_SECONDS"]` turns refresh
+    tokens on. DOT gives a refresh token a `token_family` UUID, new at the
+    authorization-code exchange and inherited on each rotation; the row here
+    is written at that exchange (`MCPOAuth2Validator.save_bearer_token`) and
+    the hard cap is measured from it. DOT's own rows cannot carry it: the
+    chain's first row need not survive `cleartokens`. A family without a row
+    is refused. Rows past the cap are pruned at each new exchange.
+    """
+
+    token_family = models.UUIDField(primary_key=True)
+    consented_at = models.DateTimeField(db_index=True)
+
+    class Meta:
+        verbose_name = "MCP refresh-token family"
+        verbose_name_plural = "MCP refresh-token families"
+
+    def __str__(self) -> str:
+        return f"{self.token_family} (consented {self.consented_at:%Y-%m-%d %H:%M})"

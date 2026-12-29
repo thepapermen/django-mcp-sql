@@ -342,6 +342,7 @@ MCP_SQL = {
 }
 
 OAUTH2_PROVIDER = {
+    # Required: this class or a subclass of it (or the app won't boot).
     "OAUTH2_VALIDATOR_CLASS": "mcp_sql.oauth.MCPOAuth2Validator",
     "SCOPES": {"mcp:sql": "Read-only SQL surface for MCP agents"},
     "DEFAULT_SCOPES": ["mcp:sql"],
@@ -349,6 +350,9 @@ OAUTH2_PROVIDER = {
     "REFRESH_TOKEN_EXPIRE_SECONDS": 0,
     "AUTHORIZATION_CODE_EXPIRE_SECONDS": 60,
     "PKCE_REQUIRED": True,
+    # Required (the app won't boot without it): store tokens as hashes only.
+    # Adding it to an existing install: docs/oauth.md, "Token storage".
+    "COMPLIANT_BCP_RFC9700_TOKEN_STORAGE": True,
     # "http" alone is fine loopback-only (the default); add "https" whenever
     # CLOUD_CLIENTS is non-empty, or the app won't boot.
     "ALLOWED_REDIRECT_URI_SCHEMES": ["http"],   # RFC 8252 loopback; add "https" for cloud clients
@@ -404,9 +408,9 @@ DRF:
 
 | Django  | Python      | DRF (supported) | django-oauth-toolkit |
 |---------|-------------|-----------------|----------------------|
-| 4.2 LTS | 3.11, 3.12  | 3.14 – 3.17     | 3.2 – 3.3            |
-| 5.2 LTS | 3.11 – 3.13 | 3.15 – 3.17     | 3.2 – 3.3            |
-| 6.0     | 3.12, 3.13  | 3.17            | 3.3                  |
+| 4.2 LTS | 3.11, 3.12  | 3.14 – 3.17     | 3.4 (3.4.1+)         |
+| 5.2 LTS | 3.11 – 3.13 | 3.15 – 3.17     | 3.4 (3.4.1+)         |
+| 6.0     | 3.12, 3.13  | 3.17            | 3.4 (3.4.1+)         |
 
 - The DRF floor is **3.14** — the lowest we support, i.e. what a legacy
   Django 4.2 app is likely already pinning. Each Django line has its own DRF

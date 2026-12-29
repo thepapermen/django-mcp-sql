@@ -211,6 +211,13 @@ DEFAULTS: dict[str, Any] = {
     # vendoring a fork is the recommended path rather than pulling it
     # directly.
     "SESSION_MODEL": None,
+    # Hard cap, in seconds, on a refresh-token chain, measured from the
+    # consent that started it and across every rotation (unlike DOT's
+    # `REFRESH_TOKEN_EXPIRE_SECONDS`, which slides with each refresh). `0`
+    # (the default) turns refresh tokens off: none are issued or accepted,
+    # so `ACCESS_TOKEN_EXPIRE_SECONDS` is the re-consent interval. See
+    # docs/oauth.md "Refresh tokens (opt-in)".
+    "REFRESH_TOKEN_MAX_AGE_SECONDS": 0,
     # === OAuth identifiers ===
     #
     # Canonical `Application.name` for the curated migration-0005 OAuth
@@ -226,10 +233,9 @@ DEFAULTS: dict[str, Any] = {
     # `Application` (Phase 3.6 RFC 7591), each named
     # `<APPLICATION_NAME>-<urlsafe16>`. The trailing dash is
     # **structural** — without it `startswith("mcp-sql")` would match
-    # both the canonical row and every DCR-minted row, defeating the
-    # consent-screen asymmetry between operator-provisioned and
-    # anonymous-registered clients (see `docs/architecture.md` "Watch out: trailing
-    # dash" for the full rationale).
+    # both the canonical row and every DCR-minted row, blurring
+    # operator-provisioned and anonymous-registered clients (see
+    # `docs/architecture.md` "Watch out: trailing dash" for the full rationale).
     "APPLICATION_NAME_PREFIX": "mcp-sql-",
     # Single OAuth scope minted, validated, and re-checked on every MCP
     # request. The colon is OAuth scope convention (`category:resource`)
@@ -579,6 +585,20 @@ class MCPSQLSettings:
 
 
 mcp_sql_settings = MCPSQLSettings()
+
+
+def refresh_tokens_enabled() -> bool:
+    """`MCP_SQL["REFRESH_TOKEN_MAX_AGE_SECONDS"]` is positive: refresh tokens
+    are on (enforced in `oauth.MCPOAuth2Validator`)."""
+    return bool(mcp_sql_settings.REFRESH_TOKEN_MAX_AGE_SECONDS > 0)
+
+
+def supported_grant_types() -> list[str]:
+    """The OAuth grant types `/o/token/` serves, as advertised to clients."""
+    return [
+        "authorization_code",
+        *(["refresh_token"] if refresh_tokens_enabled() else []),
+    ]
 
 
 def mcp_sql_config() -> "McpSqlSettings":

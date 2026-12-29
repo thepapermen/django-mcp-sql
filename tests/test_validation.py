@@ -6,9 +6,15 @@ assert the focused `ImproperlyConfigured` is raised.
 """
 
 import copy
+import os
+import subprocess
+import sys
 
 import pytest
 from django.core.exceptions import ImproperlyConfigured
+from mcp_sql.apps import McpSqlConfig
+from mcp_sql.oauth import MCPOAuth2Validator
+from mcp_sql.tests.settings import MCP_SQL as BASE_MCP_SQL
 from mcp_sql.validation import validate_mcp_sql_settings
 
 VALID = {
@@ -257,3 +263,121 @@ class TestSessionContextImportCheck:
     def test_absent_and_none_accepted(self):
         validate_mcp_sql_settings(copy.deepcopy(VALID))
         validate_mcp_sql_settings(_cfg(SESSION_CONTEXT=None))
+
+
+class TestTokenStorage:
+    """The app must not start while DOT would store tokens in cleartext."""
+
+    SETTING = "COMPLIANT_BCP_RFC9700_TOKEN_STORAGE"
+
+    def _assert_refused(self):
+        with pytest.raises(ImproperlyConfigured, match=self.SETTING):
+            McpSqlConfig.validate_settings()  # what `ready()` calls
+
+    def test_django_does_not_start(self):
+        """A real boot, so the wiring from `ready()` is covered too."""
+        code = (
+            "import django; from django.conf import settings; "
+            f"settings.OAUTH2_PROVIDER.pop({self.SETTING!r}); django.setup()"
+        )
+        result = subprocess.run(  # noqa: S603 — fixed argv, no shell
+            [sys.executable, "-c", code],
+            env={**os.environ, "DJANGO_SETTINGS_MODULE": "mcp_sql.tests.settings"},
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        assert result.returncode != 0
+        assert "ImproperlyConfigured" in result.stderr
+        assert self.SETTING in result.stderr
+
+    def test_missing_setting_rejected(self, settings):
+        settings.OAUTH2_PROVIDER = {
+            k: v for k, v in settings.OAUTH2_PROVIDER.items() if k != self.SETTING
+        }
+        self._assert_refused()
+
+    def test_empty_oauth2_provider_rejected(self, settings):
+        settings.OAUTH2_PROVIDER = {}
+        self._assert_refused()
+
+    @pytest.mark.parametrize("value", [False, None, 1, "True", "False"])
+    def test_anything_but_true_rejected(self, settings, value):
+        settings.OAUTH2_PROVIDER = {**settings.OAUTH2_PROVIDER, self.SETTING: value}
+        self._assert_refused()
+
+    def test_dot_without_the_setting_rejected(self, monkeypatch):
+        """A DOT older than 3.4 does not know the setting and would ignore it:
+        its settings object raises `AttributeError` for the name."""
+        monkeypatch.setattr("oauth2_provider.settings.oauth2_settings", object())
+        self._assert_refused()
+
+    def test_true_accepted(self, settings):
+        settings.OAUTH2_PROVIDER = {**settings.OAUTH2_PROVIDER, self.SETTING: True}
+        McpSqlConfig.validate_settings()
+
+
+_REFRESH_ON = {**BASE_MCP_SQL, "REFRESH_TOKEN_MAX_AGE_SECONDS": 3600}
+
+
+class TestRefreshTokens:
+    @pytest.mark.parametrize(
+        "value", [-1, True, False, "3600", 3600.0, None, 10 * 365 * 24 * 3600 + 1]
+    )
+    def test_invalid_cap_refused(self, value):
+        with pytest.raises(ImproperlyConfigured):
+            validate_mcp_sql_settings(
+                {**BASE_MCP_SQL, "REFRESH_TOKEN_MAX_AGE_SECONDS": value}
+            )
+
+    @pytest.mark.parametrize("value", [None, False, 1, "true"])
+    def test_on_needs_reuse_protection(self, settings, value):
+        provider = {**settings.OAUTH2_PROVIDER, "REFRESH_TOKEN_REUSE_PROTECTION": value}
+        settings.OAUTH2_PROVIDER = provider
+        with pytest.raises(ImproperlyConfigured, match="REUSE_PROTECTION"):
+            validate_mcp_sql_settings(_REFRESH_ON)
+        validate_mcp_sql_settings(BASE_MCP_SQL)  # off needs nothing
+
+    def test_on_accepts_any_idle_limit(self, settings):
+        """An idle limit shorter than the cap is stricter, so it is welcome."""
+        provider = {**settings.OAUTH2_PROVIDER, "REFRESH_TOKEN_REUSE_PROTECTION": True}
+        for value in (0, 60, 3600, 7200):
+            settings.OAUTH2_PROVIDER = {
+                **provider,
+                "REFRESH_TOKEN_EXPIRE_SECONDS": value,
+            }
+            validate_mcp_sql_settings(_REFRESH_ON)
+
+    def test_on_needs_no_grace_period(self, settings):
+        provider = {**settings.OAUTH2_PROVIDER, "REFRESH_TOKEN_REUSE_PROTECTION": True}
+        settings.OAUTH2_PROVIDER = {**provider, "REFRESH_TOKEN_GRACE_PERIOD_SECONDS": 5}
+        with pytest.raises(ImproperlyConfigured, match="GRACE_PERIOD"):
+            validate_mcp_sql_settings(_REFRESH_ON)
+        settings.OAUTH2_PROVIDER = provider
+        validate_mcp_sql_settings(_REFRESH_ON)
+
+
+class _StricterValidator(MCPOAuth2Validator):
+    pass
+
+
+class TestOAuthValidatorClass:
+    def test_a_subclass_is_accepted(self, settings):
+        settings.OAUTH2_PROVIDER = {
+            **settings.OAUTH2_PROVIDER,
+            "OAUTH2_VALIDATOR_CLASS": _StricterValidator,
+        }
+        validate_mcp_sql_settings(BASE_MCP_SQL)
+
+    def test_the_stock_validator_is_refused(self, settings):
+        provider = dict(settings.OAUTH2_PROVIDER)
+        stock = "oauth2_provider.oauth2_validators.OAuth2Validator"
+        settings.OAUTH2_PROVIDER = {**provider, "OAUTH2_VALIDATOR_CLASS": stock}
+        with pytest.raises(ImproperlyConfigured, match="OAUTH2_VALIDATOR_CLASS"):
+            validate_mcp_sql_settings(BASE_MCP_SQL)
+        # Left out, DOT falls back to the same class.
+        del provider["OAUTH2_VALIDATOR_CLASS"]
+        settings.OAUTH2_PROVIDER = provider
+        with pytest.raises(ImproperlyConfigured, match="OAUTH2_VALIDATOR_CLASS"):
+            validate_mcp_sql_settings(BASE_MCP_SQL)

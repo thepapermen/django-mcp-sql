@@ -19,6 +19,7 @@ from django.views.decorators.http import require_POST
 from mcp_sql import throttle
 from mcp_sql.conf import mcp_sql_config
 from mcp_sql.conf import mcp_sql_settings
+from mcp_sql.conf import supported_grant_types
 from oauth2_provider.models import Application
 
 # RFC 8252 §7.3 specifies `127.0.0.1` and `[::1]` as the loopback hostnames
@@ -62,6 +63,7 @@ def _registration_response(
     client_id: str,
     client_name: str,
     redirect_uris: list[str],
+    requested_grant_types: list[str],
 ) -> JsonResponse:
     """RFC 7591 §3.2.1 success body.
 
@@ -69,13 +71,14 @@ def _registration_response(
     return a byte-shape-identical 201 — the block must not be
     distinguishable from a successful registration.
     """
+    grant_types = [g for g in supported_grant_types() if g in requested_grant_types]
     return JsonResponse(
         {
             "client_id": client_id,
             "client_id_issued_at": int(timezone.now().timestamp()),
             "client_name": client_name,
             "redirect_uris": redirect_uris,
-            "grant_types": ["authorization_code"],
+            "grant_types": grant_types,
             "response_types": ["code"],
             "token_endpoint_auth_method": "none",
             "registration_client_uri": request.build_absolute_uri(
@@ -170,7 +173,9 @@ def register_client(request):  # noqa: PLR0911 — each validation produces a di
     cfg = mcp_sql_config()
     threshold = cfg["BAD_TOKEN_IP_THRESHOLD"]
     if throttle.is_ip_blocked(ip, scope="register", threshold=threshold):
-        return _registration_response(request, client_id, client_name, redirect_uris)
+        return _registration_response(
+            request, client_id, client_name, redirect_uris, requested_grant_types
+        )
 
     Application.objects.create(
         name=client_id,
@@ -188,9 +193,7 @@ def register_client(request):  # noqa: PLR0911 — each validation produces a di
         # attacker's PKCE verifier, and ends up with a 6h `mcp:sql` token
         # bound to the victim. The consent screen is CSRF-POST-only, so
         # the same phished GET cannot complete the dance. The curated
-        # `mcp-sql` Application from migration 0005 still has
-        # `skip_authorization=True` — it is operator-provisioned with
-        # known redirect URIs and predates this endpoint.
+        # `mcp-sql` Application requires it too (migration 0014).
         skip_authorization=False,
         redirect_uris=" ".join(redirect_uris),
         algorithm="",
@@ -202,4 +205,6 @@ def register_client(request):  # noqa: PLR0911 — each validation produces a di
         threshold=threshold,
     )
 
-    return _registration_response(request, client_id, client_name, redirect_uris)
+    return _registration_response(
+        request, client_id, client_name, redirect_uris, requested_grant_types
+    )

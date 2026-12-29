@@ -16,6 +16,8 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group
 from django.contrib.auth.signals import user_logged_out
 from django.db import DatabaseError
+from django.db import OperationalError
+from django.db import router
 from django.db import transaction
 from django.db.models import Q
 from django.db.models.signals import m2m_changed
@@ -27,6 +29,7 @@ from mcp_sql.conf import mcp_sql_settings
 from mcp_sql.grants import GrantsReconcileError
 from mcp_sql.grants import reconcile_grants
 from mcp_sql.models import MCPAuthRejectionLog
+from mcp_sql.models import MCPRefreshTokenFamily
 from mcp_sql.schemas import AuthRejectionReason
 
 if TYPE_CHECKING:
@@ -65,6 +68,48 @@ def revoke_mcp_tokens_on_logout(
     )
 
 
+# A deadlock with DOT's `cleartokens` stays possible: both lock several rows,
+# in no fixed order. A failed attempt has rolled back, so it can run again.
+_REVOKE_ATTEMPTS = 3
+
+
+def _delete_mcp_tokens(user: "AbstractBaseUser") -> int:
+    """Delete the user's MCP codes, refresh chains and tokens; how many tokens."""
+    # Lazy import keeps `apps.ready()` import-graph small.
+    from oauth2_provider.models import get_access_token_model
+    from oauth2_provider.models import get_grant_model
+    from oauth2_provider.models import get_refresh_token_model
+
+    AccessToken = get_access_token_model()  # noqa: N806
+    RefreshToken = get_refresh_token_model()  # noqa: N806
+
+    # Match BOTH the curated `mcp-sql` Application (exact name) AND every
+    # DCR-minted `mcp-sql-<token>` Application (prefix). The prefix carries
+    # a trailing dash, so a `startswith` on it does NOT match the canonical
+    # name — that's why the Q-OR is required here.
+    mcp_apps = Q(application__name=mcp_sql_settings.APPLICATION_NAME) | Q(
+        application__name__startswith=mcp_sql_settings.APPLICATION_NAME_PREFIX
+    )
+    using = router.db_for_write(AccessToken)
+    with transaction.atomic(using=using):
+        # In this order: first what new tokens are minted from (pending
+        # codes, the refresh chains' consent records), then the tokens. A
+        # token request in flight holds a lock on its source
+        # (`oauth._lock_token_source`), so the first deletes wait for it
+        # and the last ones see what it minted; a later one is refused.
+        get_grant_model().objects.using(using).filter(mcp_apps, user=user).delete()
+        refresh = RefreshToken.objects.using(using).filter(mcp_apps, user=user)
+        chains = refresh.filter(token_family__isnull=False)
+        MCPRefreshTokenFamily.objects.filter(
+            token_family__in=list(chains.values_list("token_family", flat=True))
+        ).delete()
+        # Access tokens before refresh tokens, or this can deadlock with
+        # `cleartokens`, which deletes a spent refresh token in that order.
+        access_deleted, _ = AccessToken.objects.filter(mcp_apps, user=user).delete()
+        refresh_deleted, _ = refresh.delete()
+        return int(refresh_deleted + access_deleted)
+
+
 def _revoke_and_audit_on_logout(*, user, client_ip, logged_out_at):
     """Best-effort post-commit MCP token revocation + a forensic audit row.
 
@@ -73,19 +118,14 @@ def _revoke_and_audit_on_logout(*, user, client_ip, logged_out_at):
     `logger.exception`) rather than surfacing as a 500 on an already-
     completed logout.
     """
-    # Lazy import keeps `apps.ready()` import-graph small.
-    from oauth2_provider.models import AccessToken
-
-    # Match BOTH the curated `mcp-sql` Application (exact name) AND every
-    # DCR-minted `mcp-sql-<token>` Application (prefix). The prefix carries
-    # a trailing dash, so a `startswith` on it does NOT match the canonical
-    # name — that's why the Q-OR is required here.
     try:
-        deleted, _ = AccessToken.objects.filter(
-            Q(application__name=mcp_sql_settings.APPLICATION_NAME)
-            | Q(application__name__startswith=mcp_sql_settings.APPLICATION_NAME_PREFIX),
-            user=user,
-        ).delete()
+        for attempt in range(1, _REVOKE_ATTEMPTS + 1):
+            try:
+                deleted = _delete_mcp_tokens(user)
+                break
+            except OperationalError:  # a deadlock Postgres broke by aborting us
+                if attempt == _REVOKE_ATTEMPTS:
+                    raise
     except DatabaseError:
         logger.exception("Failed to revoke MCP tokens on logout for user %s", user.pk)
         return

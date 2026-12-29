@@ -160,7 +160,7 @@ class MCPOAuth2Authentication(OAuth2Authentication):
         if not hasattr(django_request, "_body"):
             _ = django_request.body
 
-        # DOT 3.2.0's `OAuth2Authentication.authenticate()` returns `None`
+        # DOT's `OAuth2Authentication.authenticate()` returns `None`
         # on bad / expired / unknown / revoked tokens (it does NOT raise —
         # it sets `request.oauth2_error` and yields the anonymous result).
         # The only paths from super() that DO raise are `SuspiciousOperation`
@@ -182,7 +182,7 @@ class MCPOAuth2Authentication(OAuth2Authentication):
         # denials — every row in it names a real user whose valid-shape
         # token failed a defense-in-depth gate.
         #
-        # `has_auth_header` distinguishes "actual bearer-probe attempt"
+        # The `Authorization` header distinguishes "actual bearer-probe attempt"
         # from "anonymous traffic just hitting the endpoint": only the
         # former increments the counter and trips the block, so probe
         # intent is what the noise floor reflects (not health checks,
@@ -202,23 +202,26 @@ class MCPOAuth2Authentication(OAuth2Authentication):
         # unblock. The IP is `REMOTE_ADDR` (the proxy-stripped client IP);
         # see `throttle`'s module docstring for the edge-proxy invariant
         # that keying decision rests on.
-        has_auth_header = bool(request.headers.get("authorization"))
+        #
+        # Without the header there is no credential, so stop here. DOT would
+        # go on to accept an `access_token` query parameter (RFC 6750 §2.3),
+        # and tokens in URLs end up in access logs, proxies and `Referer`
+        # headers; the MCP authorization spec forbids them.
+        if not request.headers.get("authorization"):
+            return None
         ip = request.META.get("REMOTE_ADDR") or "unknown"
         cfg = mcp_sql_config()
         threshold = cfg["BAD_TOKEN_IP_THRESHOLD"]
-        if has_auth_header and throttle.is_ip_blocked(
-            ip, scope="bad_token", threshold=threshold
-        ):
+        if throttle.is_ip_blocked(ip, scope="bad_token", threshold=threshold):
             return None
         result = super().authenticate(request)
         if result is None:
-            if has_auth_header:
-                throttle.record_attempt(
-                    ip,
-                    scope="bad_token",
-                    window=cfg["BAD_TOKEN_IP_WINDOW_SECONDS"],
-                    threshold=threshold,
-                )
+            throttle.record_attempt(
+                ip,
+                scope="bad_token",
+                window=cfg["BAD_TOKEN_IP_WINDOW_SECONDS"],
+                threshold=threshold,
+            )
             return None
         user, token = result
 
@@ -430,15 +433,15 @@ class MCPOAuth2Authentication(OAuth2Authentication):
         bad-token path is intercepted earlier and writes to a Redis
         counter instead (see `throttle.record_attempt`).
 
-        Sits inside DRF's request `ATOMIC_REQUESTS=True` transaction on
-        the default alias. The row commits when DRF turns the subsequent
-        `AuthenticationFailed` into the 401 response (DRF treats 4xx as a
-        successful HTTP cycle and commits the request transaction). If a
-        future caller ever wraps an explicit `transaction.atomic()` block
-        around the gate sequence in `authenticate()` and re-raises inside
-        it, the audit write would roll back with the inner block — guard
-        such a wrapper with `savepoint=False` or move the audit write to
-        `transaction.on_commit` to preserve the invariant.
+        Runs in autocommit: the transport is non-atomic on every alias
+        (`views.mcp_endpoint._EveryAlias`). Inside a consumer's
+        `ATOMIC_REQUESTS` transaction this row would NOT survive — DRF's
+        exception handler marks the request transaction for rollback
+        (`set_rollback`) when it turns the subsequent
+        `AuthenticationFailed` into the 401. For the same reason, never
+        wrap the gate sequence in `authenticate()` in a
+        `transaction.atomic()` block that the `AuthenticationFailed`
+        leaves: the audit write would roll back with it.
         """
         try:
             # `user` is the package-agnostic `AbstractBaseUser`; django-stubs

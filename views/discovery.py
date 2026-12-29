@@ -10,6 +10,7 @@ from django.urls import reverse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_safe
 from mcp_sql.conf import mcp_sql_settings
+from mcp_sql.conf import supported_grant_types
 
 
 def _issuer(request: HttpRequest) -> str:
@@ -50,11 +51,9 @@ def _cors(response: JsonResponse) -> JsonResponse:
 def protected_resource_metadata(request):
     """RFC 9728 Protected Resource Metadata for the MCP SQL surface.
 
-    `bearer_methods_supported: ["header"]` reflects DOT 3.2.0's behavior:
-    `oauth2_provider.contrib.rest_framework.OAuth2Authentication` only
-    reads bearer tokens from the `Authorization` header. We don't add a
-    body/query rejection path because DOT doesn't have a body/query
-    acceptance path to override.
+    `bearer_methods_supported: ["header"]` is enforced by
+    `MCPOAuth2Authentication.authenticate`: DOT alone would also accept an
+    `access_token` query parameter.
     """
     return _cors(
         JsonResponse(
@@ -139,7 +138,7 @@ def authorization_server_metadata(request):
                 ),
                 "scopes_supported": _scopes_supported(),
                 "response_types_supported": ["code"],
-                "grant_types_supported": ["authorization_code"],
+                "grant_types_supported": supported_grant_types(),
                 "code_challenge_methods_supported": ["S256"],
                 "token_endpoint_auth_methods_supported": ["none"],
                 "revocation_endpoint_auth_methods_supported": ["none"],

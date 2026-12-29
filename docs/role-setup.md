@@ -375,15 +375,15 @@ python manage.py mcp_sql_smoke
 Expected output:
 
 ```
-Read path ok: SET LOCAL ROLE + 4 GUCs verified, SELECT FROM auth_permission ok
+Read path ok: SET LOCAL ROLE + 4 GUCs + read-only verified, SELECT FROM auth_permission ok
 Audit table mcp_sql_mcpquerylog unreadable (pgcode=42501) — 0002_revoke_audit_grants is in effect.
-Write attempt rejected as expected: ReadOnlySqlTransaction (pgcode=25006)
+No write rights for mcp_readonly_role (tables checked: 1)
+Write attempt rejected as expected: InternalError (pgcode=25006)
 ```
 
-If the third line shows `pgcode=42501 (insufficient_privilege)`, that is
-also healthy — it means the readonly guard did not catch the write but the
-grants did. If it shows any other pgcode, the smoke command exits with a
-security alarm. See the command's source for the diagnostic message.
+The last two lines check the two write guards separately: the role's rights on
+every table in the profile's `ALLOWED_MODELS`, and the read-only transaction
+(tried with a temporary table). The command fails if either is missing.
 
 If `MCP_READONLY_DATABASE_URL` is not set, the command writes a friendly
 "skipping smoke check" message and exits 0.

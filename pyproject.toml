@@ -75,10 +75,12 @@ dependencies = [
     # document the combinations that are actually supported.
     "djangorestframework>=3.14,<4",
     # DOT 3.x semantics are load-bearing: loopback port-wildcarding,
-    # validator hooks, skip_authorization flow; RFC 8707 audience binding is
-    # explicitly deferred to DOT 4.x — a major bump must be reviewed, never
-    # auto-resolved.
-    "django-oauth-toolkit>=3.2,<4",
+    # validator hooks, skip_authorization flow — a major bump must be
+    # reviewed, never auto-resolved. Floor 3.4.1: 3.4.0 introduced
+    # `COMPLIANT_BCP_RFC9700_TOKEN_STORAGE` (tokens stored as hashes only),
+    # which `validation._validate_token_storage` requires at boot, but still
+    # stored its own client-registration access tokens in cleartext.
+    "django-oauth-toolkit>=3.4.1,<4",
     # The parser is the security boundary and sqlglot bumps majors often
     # with breaking AST changes — deliberately the tightest cap; widen
     # per-major only after the CI matrix proves it.

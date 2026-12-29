@@ -569,6 +569,12 @@ def mcp_endpoint(request):
     return _invoke_wsgi_app(wsgi_app, request)
 
 
+# Non-atomic on every alias (see `_EveryAlias`): the auth gates'
+# `MCPAuthRejectionLog` rows must outlive the 401 under a consumer's
+# `ATOMIC_REQUESTS`.
+mcp_endpoint._non_atomic_requests = _EveryAlias()  # type: ignore[attr-defined]
+
+
 def _wrap_lifespan(asgi_app):
     """Enter/exit the FastMCP ASGI lifespan around every dispatch.
 

@@ -7,28 +7,36 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 
 ## Unreleased
 
-### Added
-
-- **Column rights.** An `ALLOWED_MODELS` entry may limit the readable columns
-  of its table by Django field name: `("app.Model", {"fields": ["id", "name"]})`.
-  Plain entries behave as before.
-  - `{"exclude": ["secret"]}` is also accepted but not recommended: a column added
-    later becomes readable at the next `--apply`. It is unsafe for tables holding
-    sensitive data and used at the operator's own risk.
-  - `mcp_sql_grants --apply` issues `GRANT SELECT (col, ...)`, so PostgreSQL
-    itself refuses every other column. Drift is reported per column, and a
-    whole-table grant on a restricted table is drift.
-  - Until the grants step has run, `run_query` refuses every query of a profile
-    whose role can still read more of a restricted table than declared
-    (`misconfigured`, audited). Run `--apply` in every deploy that changes a rule
-    or the fields of a model under `exclude`; the order matters, see "Deploy order"
-    in `docs/architecture.md`. `mcp_sql_smoke` runs the same check.
-  - `describe_table` lists only the readable columns of a restricted table.
-  - See `docs/architecture.md` "Column rights" for what this does not protect
-    against.
-
 ### Changed
 
+- **Breaking: the app refuses to start unless OAuth tokens are stored as
+  hashes.** `OAUTH2_PROVIDER["COMPLIANT_BCP_RFC9700_TOKEN_STORAGE"]` must be
+  `True`, otherwise startup raises `ImproperlyConfigured` naming the setting.
+  django-oauth-toolkit's default stores access and refresh tokens in
+  cleartext, usable by anyone who can read its tables. To upgrade:
+  1. Add the setting. It affects every OAuth client in the project, and
+     `REFRESH_TOKEN_GRACE_PERIOD_SECONDS` must stay 0 with it.
+  2. Upgrade, run `migrate` and restart every process: sign-in fails on one
+     still running django-oauth-toolkit 3.2 against the migrated database.
+  3. Delete all stored access and refresh tokens: those issued before the
+     switch stay readable in the database and keep working. Users sign in
+     again. The commands are in `docs/oauth.md` → "Token storage".
+- The minimum `django-oauth-toolkit` is now 3.4.1 (was 3.2): 3.4.0 added that
+  setting but did not apply it to every token it stores. From 3.4 on, a token
+  whose client sent a `resource` parameter (RFC 8707) is accepted only at that
+  URL, so behind a TLS proxy Django must see the public scheme and host (e.g.
+  via `SECURE_PROXY_SSL_HEADER`), or such tokens get a 401.
+- **Breaking: refresh tokens are off by default.** They used to be issued and
+  accepted with no age limit, although the docs said they were disabled. Now
+  none are issued and all existing ones are refused, for every OAuth client in
+  the project, so users consent once per `ACCESS_TOKEN_EXPIRE_SECONDS` (6 h).
+- **Breaking: the app refuses to start unless
+  `OAUTH2_PROVIDER["OAUTH2_VALIDATOR_CLASS"]` is
+  `mcp_sql.oauth.MCPOAuth2Validator` or a subclass of it.** The documented setup
+  already sets it. Without it django-oauth-toolkit's own validator ran and none
+  of this package's OAuth rules applied.
+- **The curated `mcp-sql` client now shows the consent page** (migration
+  `0014`), like every other client.
 - **Breaking:** a model listed twice in one profile's `ALLOWED_MODELS` now stops
   startup with an error naming it. Remove the duplicate before upgrading.
 - `describe_table` lists database column names (`owner_id`), not Django field
@@ -52,8 +60,57 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   and one whose quoted name differs only in case are no longer taken for that
   `WITH` query, so the table whitelist applies to them.
 
+### Added
+
+- `MCP_SQL["REFRESH_TOKEN_MAX_AGE_SECONDS"]` (default 0 = off) turns refresh
+  tokens on with a hard cap counted from the consent. It requires
+  `OAUTH2_PROVIDER["REFRESH_TOKEN_REUSE_PROTECTION"] = True`. Migration `0013`
+  adds the table that records each consent. A refresh by a user who is inactive
+  or no longer assigned is refused and ends that sign-in. See `docs/oauth.md` →
+  "Refresh tokens (opt-in)".
+- **Column rights.** An `ALLOWED_MODELS` entry may limit the readable columns
+  of its table by Django field name: `("app.Model", {"fields": ["id", "name"]})`.
+  Plain entries behave as before.
+  - `{"exclude": ["secret"]}` is also accepted but not recommended: a column added
+    later becomes readable at the next `--apply`. It is unsafe for tables holding
+    sensitive data and used at the operator's own risk.
+  - `mcp_sql_grants --apply` issues `GRANT SELECT (col, ...)`, so PostgreSQL
+    itself refuses every other column. Drift is reported per column, and a
+    whole-table grant on a restricted table is drift.
+  - Until the grants step has run, `run_query` refuses every query of a profile
+    whose role can still read more of a restricted table than declared
+    (`misconfigured`, audited). Run `--apply` in every deploy that changes a rule
+    or the fields of a model under `exclude`; the order matters, see "Deploy order"
+    in `docs/architecture.md`. `mcp_sql_smoke` runs the same check.
+  - `describe_table` lists only the readable columns of a restricted table.
+  - See `docs/architecture.md` "Column rights" for what this does not protect
+    against.
+
 ### Fixed
 
+- `approval_prompt=auto` no longer skips the consent page, nor does
+  `OAUTH2_PROVIDER["REQUEST_APPROVAL_PROMPT"] = "auto"`; an Application row set
+  to `skip_authorization=True` gets a 403.
+- `/mcp/sql/` and tool surfaces accept a token only in the `Authorization`
+  header. They also took it from a form body or the URL (`?access_token=…`),
+  where it ends up in access logs.
+- Logout also deletes the user's refresh tokens and pending authorization
+  codes, and a code exchange or refresh in progress at that moment no longer
+  leaves a working token behind.
+- **MCP queries now run in a read-only transaction.** The package set only
+  `default_transaction_read_only`, which affects later transactions, so a
+  `SELECT` calling a `SECURITY DEFINER` function that writes could change data
+  and commit it. Such a call now fails with "cannot execute … in a read-only
+  transaction", as does any function that writes to tables or advances a
+  sequence. Large objects are covered from PostgreSQL 16 on. `mcp_sql_smoke`
+  used to pass without this; it now checks the read-only transaction and the
+  role's write rights on every declared table separately.
+- **`MCPAuthRejectionLog` rows of `/mcp/sql/` were lost under
+  `ATOMIC_REQUESTS`.** With `ATOMIC_REQUESTS=True` on the alias holding the
+  audit tables, every denial of a known user (removed MFA, revoked profile,
+  dead session, wrong scope or application, inactive account) was rolled back
+  together with the 401. The endpoint is now non-atomic on every alias, like
+  the tool surfaces.
 - `mcp_sql_grants` sees grants on materialized views: they were granted again on
   every `--apply` and never revoked. It also sees tables that the search path
   finds outside the schema `public`.

@@ -120,6 +120,7 @@ class McpSqlSettings(TypedDict):
     RESOURCE_NAME: NotRequired[str]
     MFA_CHECKER: NotRequired[str]
     SESSION_MODEL: NotRequired[str]
+    REFRESH_TOKEN_MAX_AGE_SECONDS: NotRequired[int]
     APPLICATION_NAME: NotRequired[str]
     APPLICATION_NAME_PREFIX: NotRequired[str]
     SCOPE: NotRequired[str]
@@ -571,6 +572,103 @@ def _validate_tool_surfaces(cfg: Mapping[str, Any]) -> None:
         paths[entry["PATH"]] = owner
 
 
+def _validate_token_storage() -> None:
+    """DOT must store access and refresh tokens as hashes only.
+
+    With DOT's default (`False`) both token tables hold usable bearer tokens,
+    so whoever can read them (a backup, an admin account, an SQL tool) can act
+    as the token's user. Read through `oauth2_settings`, the object DOT itself
+    consults, rather than the raw `OAUTH2_PROVIDER` dict: a DOT too old to know
+    the setting then fails here too, instead of ignoring the key and storing
+    readable tokens. Exactly `True`, so a truthy string such as "False" is not
+    taken for consent."""
+    # Lazy: importing it reads Django settings, and this module must stay
+    # importable without them (`make test-install`).
+    from oauth2_provider.settings import oauth2_settings
+
+    value = getattr(oauth2_settings, "COMPLIANT_BCP_RFC9700_TOKEN_STORAGE", None)
+    if value is not True:
+        msg = (
+            "OAUTH2_PROVIDER['COMPLIANT_BCP_RFC9700_TOKEN_STORAGE'] must be True "
+            f"(got {value!r}): without it django-oauth-toolkit stores access and "
+            "refresh tokens in cleartext. Add the setting (it needs "
+            "django-oauth-toolkit 3.4.1 or later), then delete the tokens stored "
+            "before it was on (docs/oauth.md, 'Token storage')."
+        )
+        raise ImproperlyConfigured(msg)
+
+
+def _validate_oauth_validator() -> None:
+    """DOT must use `MCPOAuth2Validator` or a subclass of it.
+
+    It enforces the client, scope and PKCE rules, the refresh-token switch and
+    cap, and the logout guarantees. DOT's stock validator, its default,
+    enforces none of them, and nothing else would report that. A subclass is
+    how a consumer adds stricter rules of its own."""
+    # Lazy: these need Django settings and loaded models.
+    from mcp_sql.oauth import MCPOAuth2Validator
+    from oauth2_provider.settings import oauth2_settings
+
+    value = oauth2_settings.OAUTH2_VALIDATOR_CLASS
+    if not (isinstance(value, type) and issubclass(value, MCPOAuth2Validator)):
+        msg = (
+            "OAUTH2_PROVIDER['OAUTH2_VALIDATOR_CLASS'] must be "
+            f"'mcp_sql.oauth.MCPOAuth2Validator' or a subclass of it (got {value!r}): "
+            "any other class drops this package's rules for clients, scopes, PKCE, "
+            "refresh tokens and logout."
+        )
+        raise ImproperlyConfigured(msg)
+
+
+# Upper bound for REFRESH_TOKEN_MAX_AGE_SECONDS: ten years. Far beyond any
+# real use; a huge value would overflow `timedelta` at every token exchange.
+_REFRESH_TOKEN_MAX_AGE_LIMIT = 10 * 365 * 24 * 3600
+
+
+def _validate_refresh_tokens(cap: Any) -> None:
+    """`REFRESH_TOKEN_MAX_AGE_SECONDS` itself, and what a positive one needs
+    from DOT.
+
+    - `REFRESH_TOKEN_REUSE_PROTECTION` must be True. Every refresh rotates,
+      but rotation alone only spends the presented token: whoever uses a
+      stolen one first would keep a working chain until the cap. With it, a
+      second use of a token revokes the whole chain (required for public
+      clients by OAuth 2.1 §4.3.1 and RFC 9700 §4.14.2).
+    - `REFRESH_TOKEN_GRACE_PERIOD_SECONDS` must be 0. A grace period answers
+      a second use with the tokens already issued, which hashed storage no
+      longer has: DOT fails with a 500.
+
+    `cap` is the raw value: pydantic's lax mode takes "3600" and True.
+    """
+    if type(cap) is not int or not 0 <= cap <= _REFRESH_TOKEN_MAX_AGE_LIMIT:
+        msg = (
+            "MCP_SQL.REFRESH_TOKEN_MAX_AGE_SECONDS must be an int from 0 (refresh "
+            f"tokens off) to {_REFRESH_TOKEN_MAX_AGE_LIMIT} (10 years); got {cap!r}"
+        )
+        raise ImproperlyConfigured(msg)
+    if cap == 0:
+        return
+
+    from oauth2_provider.settings import oauth2_settings  # lazy: see above
+
+    if oauth2_settings.REFRESH_TOKEN_REUSE_PROTECTION is not True:
+        msg = (
+            "MCP_SQL.REFRESH_TOKEN_MAX_AGE_SECONDS turns refresh tokens on, which "
+            "requires OAUTH2_PROVIDER['REFRESH_TOKEN_REUSE_PROTECTION'] = True "
+            f"(got {oauth2_settings.REFRESH_TOKEN_REUSE_PROTECTION!r}): without it "
+            "whoever uses a stolen refresh token first keeps a working chain."
+        )
+        raise ImproperlyConfigured(msg)
+    if oauth2_settings.REFRESH_TOKEN_GRACE_PERIOD_SECONDS != 0:
+        msg = (
+            "MCP_SQL.REFRESH_TOKEN_MAX_AGE_SECONDS turns refresh tokens on, which "
+            "requires OAUTH2_PROVIDER['REFRESH_TOKEN_GRACE_PERIOD_SECONDS'] = 0 "
+            f"(got {oauth2_settings.REFRESH_TOKEN_GRACE_PERIOD_SECONDS!r}): a grace "
+            "period needs readable tokens, and tokens are stored as hashes."
+        )
+        raise ImproperlyConfigured(msg)
+
+
 def validate_mcp_sql_settings(cfg: Mapping[str, Any]) -> None:
     """Validate the `MCP_SQL` settings dict on startup.
 
@@ -581,6 +679,9 @@ def validate_mcp_sql_settings(cfg: Mapping[str, Any]) -> None:
     - Each profile in `PROFILES` has non-empty unique ROLE /
       PERMISSION_CODENAME / GROUP_NAME and `app_label.ModelName`-shaped
       `ALLOWED_MODELS`; model resolution is deferred to runtime.
+    - `OAUTH2_PROVIDER` must have DOT store tokens as hashes only, use this
+      package's validator (or a subclass), and detect refresh-token reuse
+      when refresh tokens are on.
 
     Raises `ImproperlyConfigured` on any violation so Django startup
     halts with a single, focused error rather than a cascade of
@@ -622,3 +723,6 @@ def validate_mcp_sql_settings(cfg: Mapping[str, Any]) -> None:
     _validate_profiles(cfg["PROFILES"])
     _validate_cloud_clients(cfg.get("CLOUD_CLIENTS", []))
     _validate_tool_surfaces(cfg)
+    _validate_token_storage()
+    _validate_oauth_validator()
+    _validate_refresh_tokens(cfg.get("REFRESH_TOKEN_MAX_AGE_SECONDS", 0))

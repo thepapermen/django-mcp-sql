@@ -9,8 +9,10 @@ responding to an incident.
 ## Architecture in five lines
 
 - Single OAuth Application `mcp-sql`; single scope `mcp:sql`; PKCE
-  required; `authorization_code` grant only.
-- Token lifetime: 6 h access, no refresh tokens, 60 s authorization code.
+  required; `authorization_code` grant only (plus `refresh_token` if
+  [turned on](#refresh-tokens-opt-in)).
+- Token lifetime: 6 h access, 60 s authorization code, no refresh tokens
+  unless [turned on](#refresh-tokens-opt-in).
 - Custom DRF auth class `MCPOAuth2Authentication` mounted **only** on
   `/mcp/sql/` — never in `REST_FRAMEWORK["DEFAULT_AUTHENTICATION_CLASSES"]`.
 - Issuance gate at `/o/authorize/`: `is_active AND is_mfa_enabled AND
@@ -34,7 +36,7 @@ discovery surface comprises two anonymous-GET endpoints plus the
 | URL | RFC | What it says |
 |---|---|---|
 | `/.well-known/oauth-protected-resource/mcp/sql` | [RFC 9728](https://www.rfc-editor.org/rfc/rfc9728) | Protected Resource Metadata: `resource` (the MCP endpoint URL), `resource_name` (the env's human-readable identity, from `MCP_SQL["RESOURCE_NAME"]`), `authorization_servers`, `scopes_supported=["mcp:sql"]`, `bearer_methods_supported=["header"]`. |
-| `/.well-known/oauth-authorization-server/o` | [RFC 8414](https://www.rfc-editor.org/rfc/rfc8414) | Authorization Server Metadata: `issuer` (`https://<host>/o`, scoped to DOT's mount per RFC 8414 §3.1), `authorization_endpoint=/o/authorize/`, `token_endpoint=/o/token/`, `revocation_endpoint=/o/revoke_token/`, `scopes_supported`, `response_types_supported=["code"]`, `grant_types_supported=["authorization_code"]`, `code_challenge_methods_supported=["S256"]` (SHA-256 PKCE; enforced by `MCPOAuth2Validator`), `token_endpoint_auth_methods_supported=["none"]` (public client). |
+| `/.well-known/oauth-authorization-server/o` | [RFC 8414](https://www.rfc-editor.org/rfc/rfc8414) | Authorization Server Metadata: `issuer` (`https://<host>/o`, scoped to DOT's mount per RFC 8414 §3.1), `authorization_endpoint=/o/authorize/`, `token_endpoint=/o/token/`, `revocation_endpoint=/o/revoke_token/`, `scopes_supported`, `response_types_supported=["code"]`, `grant_types_supported=["authorization_code"]` (plus `"refresh_token"` when [on](#refresh-tokens-opt-in)), `code_challenge_methods_supported=["S256"]` (SHA-256 PKCE; enforced by `MCPOAuth2Validator`), `token_endpoint_auth_methods_supported=["none"]` (public client). |
 
 The `/mcp/sql/` 401 response advertises the RFC 9728 URL and the one scope
 the endpoint accepts:
@@ -94,7 +96,7 @@ Application named `mcp-sql-<urlsafe-token>`.
 3. claude POSTs to /o/register with its loopback redirect_uri
    ← 201 with a fresh client_id
 4. claude redirects the browser to /o/authorize/?client_id=<fresh>&...
-5. user completes login + MFA + (skipped consent)
+5. user completes login + MFA + the consent click
 6. /o/authorize/ → 302 to claude's loopback callback with ?code=...
 7. claude POSTs code + code_verifier to /o/token/ with the fresh client_id
    ← 200 with bearer
@@ -212,11 +214,10 @@ full threat-model analysis.
    point.
 
    **The consent click recurs every 6 h** for the same user. Token TTL
-   is 6 h and refresh tokens are disabled (see "Token lifetime / freshness
-   FAQ"), so Claude Code re-OAuths whenever the token expires; DOT's
-   default consent template has no "remember my choice" mechanism, so
-   the user sees the page each time. This is deliberate: see
-   "DCR-minted clients require consent" below.
+   is 6 h and refresh tokens are off by default, so Claude Code re-OAuths
+   whenever the token expires, and the page has no "remember my choice".
+   This is deliberate: see "Every client requires consent" below. To ask
+   less often, see [Refresh tokens](#refresh-tokens-opt-in).
 
 ### Run the connecting client safely (untrusted data)
 
@@ -250,17 +251,17 @@ annotations, so a client may auto-approve `list_tables` / `describe_table` /
 The annotations say nothing about the agent's other tools, which is exactly
 why the two mitigations above matter.
 
-### DCR-minted clients require consent
+### Every client requires consent
 
-Every Application created via `/o/register` (i.e. every Claude Code
-install) has `skip_authorization=False`. This forces the OAuth consent
-screen on every `/o/authorize/` call for these clients. The curated
-`mcp-sql` Application from migration 0005 keeps `skip_authorization=True`
-because operators provisioned its redirect URI in the migration — there
-is no rogue-client path to that row.
+The package creates every Application with `skip_authorization=False`, the
+curated `mcp-sql` row included (migration 0014), so every `/o/authorize/` call shows the consent
+page. `MCPAuthorizationView` also overrides `approval_prompt` and
+`OAUTH2_PROVIDER["REQUEST_APPROVAL_PROMPT"]`: with `auto`, DOT would skip the
+page while the user holds an unexpired token for the same client. A row set
+back to `skip_authorization=True` gets a 403, never a code.
 
-The asymmetry exists because of the attack chain the consent screen
-breaks:
+This is the attack chain the consent screen breaks. (The curated client
+needs no registration: its redirect accepts any port on `127.0.0.1`.)
 
 1. Attacker discovers `/o/register` from the public `/.well-known/...`
    discovery doc (RFC 8414 requires the field — anonymous-readable by
@@ -335,10 +336,8 @@ admitted that you did not name.
 **What each entry does.** On `migrate`, a `post_migrate` receiver
 (`provision_mcp_cloud_clients`, mirroring `provision_mcp_profiles`)
 materializes one curated `Application` per entry: public / PKCE,
-`authorization_code`, **no secret**, and — unlike the canonical `mcp-sql` row
-but like every DCR client — `skip_authorization=False` (consent required; the
-redirect is off-device, so the same phishing surface that motivates DCR
-consent applies). The `mcp-sql-` prefix on the `client_id` means logout
+`authorization_code`, **no secret**, and — like every client —
+`skip_authorization=False` (consent required). The `mcp-sql-` prefix on the `client_id` means logout
 revocation already covers these tokens; the `.` after `cloud` keeps the id
 disjoint from DCR's `mcp-sql-<22 url-safe chars>` shape (a `.` is not in the
 url-safe-base64 alphabet).
@@ -391,11 +390,10 @@ that public `https` origin (if a proxy terminates TLS, set
    and paste the derived `client_id` (`mcp-sql-cloud.<NAME>`). Leave the client
    secret **blank** (these are public/PKCE clients).
 4. The user connects: login + MFA + the one-click consent screen, then tool
-   calls work. As with loopback clients, **consent recurs every 6 h** — token
-   TTL is 6 h and refresh tokens are disabled, so a cloud user re-consents each
-   time the token expires. There is no "remember me"; this is deliberate (same
-   rationale as [DCR-minted clients require
-   consent](#dcr-minted-clients-require-consent)).
+   calls work. As with loopback clients, **consent recurs every 6 h** (the
+   token TTL) unless [refresh tokens](#refresh-tokens-opt-in) are on. There is
+   no "remember me"; this is deliberate (see [Every client requires
+   consent](#every-client-requires-consent)).
 
 **Strongly recommended: a cloud-tolerant `SESSION_MODEL`.** A cloud client's
 token lives in the provider's cloud, and a tool call can arrive minutes after
@@ -558,17 +556,121 @@ tripwires; `CALL_LIMIT` bounds a surface's volume.
 
 ## Revoking access
 
-Three paths by urgency:
+By urgency:
 
 | Urgency | Action | Effect |
 |---|---|---|
 | User-driven | The user logs out of the web app | `user_logged_out` signal deletes the user's MCP-purpose tokens — the canonical `mcp-sql` Application, every DCR-minted `mcp-sql-<token>` client, **and** every settings-declared `mcp-sql-cloud.<name>` client (all covered by `Q(application__name="mcp-sql") \| Q(application__name__startswith="mcp-sql-")`) |
-| Operator, keep cohort | `python manage.py shell -c "from oauth2_provider.models import AccessToken; AccessToken.objects.filter(user__email='alice@example.com').delete()"` | Outstanding tokens dropped in < 1 s; user can re-OAuth |
+| Operator, keep cohort | `python manage.py shell -c "from oauth2_provider.models import AccessToken, Grant, RefreshToken; [m.objects.filter(user__email='alice@example.com').delete() for m in (Grant, RefreshToken, AccessToken)]"` | Outstanding tokens dropped in < 1 s; user can re-OAuth |
+| Password compromised | Change it, **then** run the snippet above (or have the user log out) | Changing a password revokes no MCP token by itself |
 | Operator, kick out | Remove from `mcp_sql_users` group (admin) | Outstanding tokens still exist in DB but `MCPOAuth2Authentication` re-checks the perm on every request and rejects. Combine with the token-delete shell snippet for a clean state. |
 
 The 6 h hard cap on `access_token` lifetime is the worst-case fallback:
 even with no other action, a leaked or no-longer-needed token expires
-within 6 h.
+within 6 h. With [refresh tokens](#refresh-tokens-opt-in) on, access can be
+renewed until their cap.
+
+## Refresh tokens (opt-in)
+
+Off by default: none are issued, and any presented, including one issued by an
+earlier version, gets `invalid_grant`. The user then consents every
+`ACCESS_TOKEN_EXPIRE_SECONDS` (6 h). To let clients renew without the user:
+
+```python
+MCP_SQL = {
+    # ...
+    "REFRESH_TOKEN_MAX_AGE_SECONDS": 7 * 24 * 3600,
+}
+OAUTH2_PROVIDER = {
+    # ...
+    "REFRESH_TOKEN_REUSE_PROTECTION": True,   # the app won't boot without it
+    "REFRESH_TOKEN_EXPIRE_SECONDS": 7 * 24 * 3600,
+}
+```
+
+- **The cap runs from the consent** (strictly, from the code exchange that
+  follows it), whatever the number of refreshes. No access token outlives it
+  either (one issued before you lowered the cap keeps its lifetime); after it the
+  user consents again.
+- **Lowering the cap or turning refresh tokens off is not a revocation**:
+  raising it or turning them on again can make existing chains usable again.
+  To end them, delete the tokens.
+- Password-grant clients of your own in the same project get no refresh
+  tokens, on or off.
+- **Every refresh replaces the refresh token, and a second use of an old one
+  revokes that sign-in's tokens**, so a stolen token and the original cannot
+  both stay in use. A client that sends the same refresh twice (two at once, or
+  a retry after losing the response) is signed out too, and the user consents
+  again. `REFRESH_TOKEN_GRACE_PERIOD_SECONDS`, which would soften this, must be
+  0: it cannot work with hashed tokens. Both `REFRESH_TOKEN_*` settings of
+  django-oauth-toolkit apply to every OAuth client in the project.
+- **What still ends access early:** logout deletes the user's refresh tokens
+  with the access tokens, and every MCP request re-checks the account, MFA, the
+  assignment and the opt-in session gate. A refresh by a user who is inactive or
+  no longer assigned is refused and ends that sign-in: given access again, they
+  consent again. (One that no client tried to refresh meanwhile continues.) **A password change revokes
+  nothing**, neither access nor refresh tokens; use the snippet under
+  [Revoking access](#revoking-access).
+- **`REFRESH_TOKEN_EXPIRE_SECONDS`** is django-oauth-toolkit's own idle limit,
+  for every OAuth client in the project: a sign-in left unused that long after
+  its last access token expired is over. It may be shorter than the cap. It is
+  also how long `python manage.py cleartokens` keeps replaced refresh tokens.
+  If you run that on a schedule, a stolen token is only noticed within this
+  time: when the owner comes back later, their old token is refused, but the
+  thief's sign-in goes on until the cap or the owner's logout. At `0` there is
+  no idle limit and `cleartokens` never deletes replaced tokens, so the table
+  keeps growing.
+- To add stricter rules of your own, subclass `mcp_sql.oauth.MCPOAuth2Validator`
+  and name the subclass in `OAUTH2_PROVIDER["OAUTH2_VALIDATOR_CLASS"]`. The app
+  won't boot with any other validator: none of the rules above would apply.
+- Clients that registered while refresh tokens were off may need to be added
+  again before they use them.
+
+## Token storage
+
+`OAUTH2_PROVIDER["COMPLIANT_BCP_RFC9700_TOKEN_STORAGE"] = True` is required:
+without it the app raises `ImproperlyConfigured` at startup. With it,
+django-oauth-toolkit stores only a SHA-256 hash of each access and refresh
+token it issues, so reading the token tables (a backup, an admin account, an
+SQL tool) yields nothing that can be presented as a token.
+
+The setting applies to every OAuth client in the project, not only the MCP
+ones. Keep `OAUTH2_PROVIDER["REFRESH_TOKEN_GRACE_PERIOD_SECONDS"]` at 0 (the
+default) with it: within a grace period django-oauth-toolkit answers with the
+previously issued token, which is no longer stored, so the refresh request
+fails. This package checks that at startup only when its own [refresh
+tokens](#refresh-tokens-opt-in) are on; `manage.py check --deploy` reports it
+as `oauth2_provider.E001`.
+
+**Turning it on in an existing install.** Tokens issued earlier stay readable
+in the database *and keep working*, so delete them:
+
+1. Upgrade, add the setting, run `migrate` (it applies django-oauth-toolkit's
+   own migrations too) and restart every process. Sign-in fails on a process
+   still running django-oauth-toolkit 3.2 once the database is migrated.
+2. When every process runs with the setting (one without it still writes
+   readable tokens), run in `python manage.py shell`:
+
+   ```python
+   from oauth2_provider.models import AccessToken, RefreshToken
+
+   RefreshToken.objects.all().delete()
+   AccessToken.objects.all().delete()
+   ```
+
+   Delete all rows, not only the readable ones: whoever copied an old refresh
+   token may already have exchanged it for tokens stored as hashes.
+3. This ends every OAuth client's access in the project. Users sign in again
+   from their client; reissue any token your own code created. Tokens
+   in older backups stop working with the rows, unless such a backup is
+   restored; then repeat step 2.
+
+Three limits. Authorization codes are still stored as issued; they are
+single-use, expire in 60 s and need the PKCE verifier. Only tokens
+django-oauth-toolkit issues are hashed: a row your own code creates with
+`AccessToken.objects.create(token=...)` keeps its readable value. And the
+setting covers the database only: at `DEBUG` level the `oauthlib` logger
+writes tokens to the log, so keep it at `INFO` or above.
 
 ## Incident playbooks
 
@@ -602,15 +704,16 @@ within 6 h.
 
 - Standard allauth MFA recovery (out of scope of this runbook) is the
   primary path.
-- Outstanding MCP tokens remain valid until expiry (6 h hard cap).
+- Outstanding MCP tokens remain valid until expiry (6 h, or the refresh cap
+  when [refresh tokens](#refresh-tokens-opt-in) are on).
   Force-delete via the shell snippet if the device is suspected to be
   compromised. The `is_mfa_enabled` re-check inside
   `MCPOAuth2Authentication` will not catch this scenario until the user
   explicitly removes the now-lost MFA device through allauth.
 - **Important**: setting up MFA on a new device does **not** revoke the
   old tokens — `is_mfa_enabled(user)` returns True as long as ANY
-  registered Authenticator exists. The old tokens keep working until the
-  6 h cap expires them, even if the original device is gone. Force-delete
+  registered Authenticator exists. The old tokens keep working until they
+  expire (as above), even if the original device is gone. Force-delete
   is therefore the only mechanism that invalidates outstanding tokens
   immediately for a suspected-compromised user. Re-MFA alone is not enough.
 
@@ -701,14 +804,13 @@ volume.
 
 - **Why 6 h?** Bounded blast radius on a leaked token; comfortably spans
   a typical workday so users don't re-OAuth mid-session.
-- **Why no refresh tokens?** Adds lifecycle complexity not worth it for
-  internal use. Users re-OAuth silently (the session-trust gate at
-  `/o/authorize/` runs without re-prompting MFA so long as the Django
-  session is still valid) every 6 h, mediated by Claude Code. Technical
-  note: DOT 3.2.0 still emits a `refresh_token` field in the `/o/token/`
-  response, but `REFRESH_TOKEN_EXPIRE_SECONDS=0` sets its lifetime to
-  zero — it cannot actually be used to refresh. Effective behavior is
-  no-refresh; the field is cosmetic.
+- **Why no refresh tokens by default?** A stolen one would outlive the 6 h
+  cap. Without them the user clicks through the consent page every 6 h; MFA is
+  not asked again while the Django session is valid. See [Refresh
+  tokens](#refresh-tokens-opt-in) to turn them on.
+- **Why not `REFRESH_TOKEN_EXPIRE_SECONDS`?** It does not turn refresh tokens
+  off (django-oauth-toolkit reads `0` as "no limit") and does not cap them: it
+  counts from the last refresh, not from the consent.
 - **Why no idle timeout?** Out of scope. The 6 h hard cap + logout
   revocation + the daily-volume Sentry alerts bound exposure for **every**
   consumer. A consumer that enables the **opt-in** session-existence gate
@@ -812,10 +914,8 @@ claude
 
 If the flow stalls at the browser redirect, check the
 `oauth2_provider_application` row matches the migration's expected
-values (`mcp-sql`, public, PKCE, `skip_authorization=True` **for the
-curated row only** — DCR-minted `mcp-sql-<token>` rows have
-`skip_authorization=False`, see "DCR-minted clients require consent"
-above), loopback redirect URIs:
+values (`mcp-sql`, public, PKCE, `skip_authorization=False`, see "Every
+client requires consent" above), loopback redirect URIs:
 
 ```sql
 SELECT name, client_id, client_type, authorization_grant_type,
@@ -824,14 +924,14 @@ FROM oauth2_provider_application
 WHERE name LIKE 'mcp-sql%';
 ```
 
-Expected: exactly one row with `name='mcp-sql'` and
-`skip_authorization=true`, plus zero or more `name='mcp-sql-<token>'`
-rows with `skip_authorization=false` (one per `claude mcp add`
-invocation across all developers).
+Expected: exactly one row with `name='mcp-sql'`, plus zero or more
+`name='mcp-sql-<token>'` rows (one per `claude mcp add` invocation across all
+developers), all with `skip_authorization=false`.
 
 If the curated row is missing, the `0005_create_mcp_sql_application`
 migration did not run — re-apply with `python manage.py migrate mcp_sql`.
-If a DCR-minted row has `skip_authorization=true` despite this guidance,
+If the curated row has `skip_authorization=true`, migration 0014 did not run.
+If a DCR-minted row has it,
 it predates the security fix; delete it and have the developer
 re-register via `claude mcp add`.
 
@@ -875,8 +975,8 @@ control so none is a live exposure:
   expiry and old `MCPQueryLog` / `MCPAuthRejectionLog` rows are not
   auto-pruned. Negligible DB load until the cohort grows substantially.
 - **"Application bound to creating user" (full anti-phishing defense).** The
-  consent-screen asymmetry (see [DCR-minted clients require
-  consent](#dcr-minted-clients-require-consent)) converts the silent-GET
+  consent screen (see [Every client requires
+  consent](#every-client-requires-consent)) converts the silent-GET
   phishing attack into one needing the victim's active click; binding each
   DCR client to its creator would close the gap fully, at the cost of a
   schema change on `oauth2_provider_application`.
