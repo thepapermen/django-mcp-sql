@@ -245,7 +245,7 @@ Applied: +1 grant(s), -0 revoke(s) across 1 profile(s).
 ```
 
 Or, after restricting a table that was exposed as a whole
-(`("app.Other", {"exclude": ["secret"]})`, see
+(`("app.Other", {"fields": ["id", "name"]})`, see
 [Column rights](architecture.md#column-rights)):
 
 ```
@@ -255,8 +255,10 @@ Applied: +1 grant(s), -1 revoke(s) across 1 profile(s).
 ```
 
 Until this step has run, every query of that profile is refused as
-`misconfigured`: the role could still read the hidden column. Run it in the same
-deploy that changes the setting.
+`misconfigured`: the role could still read the hidden column. When closing a
+column, run it before the workers restart; when opening one, after. See "Deploy
+order" in [Column rights](architecture.md#column-rights), which also explains why
+`exclude` is not recommended: it is unsafe for tables holding sensitive data.
 
 ### Drift detection on every `migrate` (advisory)
 

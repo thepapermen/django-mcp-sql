@@ -230,7 +230,7 @@ def run_query(  # noqa: PLR0911, PLR0913, PLR0915 — linear audited pipeline by
             connections[db_alias].cursor() as cur,
         ):
             enter_readonly_session(cur, role=profile.role, session_context=session_ctx)
-            _verify_column_rights(cur, profile)
+            verify_column_rights(cur, profile)
             cur.execute(wrapped_sql)
             raw_rows = cur.fetchall()
             columns = [c.name for c in cur.description] if cur.description else []
@@ -392,7 +392,7 @@ def audit_tool_call(  # noqa: PLR0913
     )
 
 
-def _verify_column_rights(cur: "CursorWrapper", profile: Profile) -> None:
+def verify_column_rights(cur: "CursorWrapper", profile: Profile) -> None:
     """Fail closed: raise if the role can read more of a restricted table than
     declared, as when the grants were not applied after a settings change.
 
@@ -429,7 +429,7 @@ def _refuse_misconfigured(  # noqa: PLR0913
     Two callers. A SESSION_CONTEXT hook that raises, returns a non-Mapping, or
     returns a GUC name outside the `mcp_sql.*` namespace (all surfaced by the
     eager `validate_session_context` call in `run_query`, before any DB work).
-    And `_verify_column_rights`. One audit row + Sentry ERROR, then a
+    And `verify_column_rights`. One audit row + Sentry ERROR, then a
     structured `QueryResult` (closed `MISCONFIGURED` reason) instead of the
     raw exception escaping to the MCP transport unaudited. Unlike the
     pre-parse alias misconfig, parsing and LIMIT-wrapping have already

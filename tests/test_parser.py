@@ -7,8 +7,6 @@ UNION, and qualified column references to prove the validator doesn't
 over-reject normal SELECT shapes.
 """
 
-from itertools import count
-
 import pytest
 from mcp_sql import parser
 from mcp_sql.parser import QueryRejectedError
@@ -749,6 +747,9 @@ class TestFunctionsThatRunSqlText:
             "ts_rewrite",
             "crosstab",
             "crosstab2",
+            "crosstab3",
+            "crosstab4",
+            "crosstab_hash",
             "connectby",
             "xpath_table",
             "schema_to_xml",
@@ -901,10 +902,6 @@ class TestRenderChecked:
             ("x); RESET ROLE; SELECT 1 --", OutcomeReason.MULTI_STATEMENT),
             ("x), (SELECT max(a) FROM other) --", OutcomeReason.DISALLOWED_TABLE),
             ("x), set_config(a, b, true) --", OutcomeReason.DISALLOWED_FUNCTION),
-            (
-                "x), DATE_BIN(a, b, ''c); RESET ROLE --'') --",
-                OutcomeReason.MULTI_STATEMENT,
-            ),
         ],
     )
     def test_string_that_becomes_sql_is_rejected(self, payload, reason):
@@ -940,13 +937,32 @@ class TestRenderChecked:
     def test_field_of_a_composite_value_is_allowed(self):
         assert self._render("SELECT (w.address).city, w.version FROM widget w")
 
-    def test_sql_that_never_settles_is_rejected(self, monkeypatch):
-        spaces = count(1)
+    @pytest.mark.parametrize("cast", ["public.has_flag", "pg_catalog.pg_lsn"])
+    def test_type_name_with_a_schema_is_allowed(self, cast):
+        assert self._render(f"SELECT id::{cast} FROM widget")  # noqa: S608
+
+    def test_users_own_function_named_like_crosstab_is_allowed(self):
+        assert self._render("SELECT crosstabulate(id) FROM widget")
+
+    def test_runs_the_text_that_was_checked(self):
+        """Written once more, the inner string would become SQL too."""
+        sql = self._render(
+            "SELECT DATE_BIN(a, b, 'x), DATE_BIN(a, b, ''c); RESET ROLE --'') --') "
+            "FROM widget"
+        )
+        assert "'C); RESET ROLE --'" in sql
+
+    def test_quoted_operator_schema_is_not_replaced(self):
+        """`"my ops"` must not become the other schema `myops`."""
+        sql = self._render('SELECT id FROM widget WHERE a OPERATOR("my ops".=) b')
+        assert "myops" not in sql
+
+    def test_sql_whose_limit_is_not_last_is_rejected(self, monkeypatch):
         write = parser._to_sql
         monkeypatch.setattr(
-            parser, "_to_sql", lambda *a, **k: write(*a, **k) + " " * next(spaces)
+            parser, "_to_sql", lambda *a, **k: write(*a, **k) + " FOR UPDATE"
         )
-        with pytest.raises(QueryRejectedError, match="changes its meaning") as exc:
+        with pytest.raises(QueryRejectedError, match="rewritten safely") as exc:
             self._render("SELECT id FROM widget")
         assert exc.value.reason == OutcomeReason.PARSE_ERROR
 
@@ -976,8 +992,11 @@ class TestRenderChecked:
             "WITH q AS (SELECT id FROM widget) SELECT count(*) FROM q LIMIT 5",
             "SELECT id FROM widget UNION ALL SELECT id FROM widget ORDER BY 1",
             "SELECT date_trunc('day', a), extract(epoch FROM b) FROM widget",
+            "SELECT id FROM ONLY widget -- note",
+            "SELECT a, count(*) FROM widget GROUP BY ROLLUP (a)",
+            "SELECT a, count(*) FROM widget GROUP BY GROUPING SETS ((a), ())",
             "SELECT a->>'k', a #>> '{x,y}', a::text, b::numeric(10, 2) FROM widget",
         ],
     )
-    def test_honest_query_settles(self, sql):
-        assert self._render(sql).endswith("LIMIT 11")
+    def test_honest_query_is_accepted(self, sql):
+        assert self._render(sql).endswith("\nLIMIT 11")

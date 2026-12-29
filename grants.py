@@ -207,6 +207,13 @@ def readable_columns(profile: Profile) -> dict[str, dict[str, "Field[Any, Any]"]
                 "entry of the profile also exposes. Keep one entry per table."
             )
             raise GrantsReconcileError(msg)
+        if '"' in table:
+            msg = (
+                f"{where}: the columns of table {table!r} cannot be restricted, "
+                "because its name contains a double quote. Remove the column rule, "
+                "or use a `db_table` without one."
+            )
+            raise GrantsReconcileError(msg)
         if len(table.encode()) > PG_MAX_NAME_BYTES:
             msg = (
                 f"{where}: table name {table!r} is longer than PostgreSQL's "
@@ -421,7 +428,7 @@ def reconcile_grants(*, strict: bool, apply: bool) -> DriftDiff:
     `ProfileDrift`. Self-referential whitelist entries, unusable column rules
     and view-parity drift always raise (`GrantsReconcileError`) — those are
     code-level misconfigurations, not env-level state. So does an apply that
-    leaves a restricted table's rights other than declared. In strict mode a
+    leaves any table's rights other than declared. In strict mode a
     missing role or membership raises; in lenient mode that profile is skipped
     with a WARNING and the others are still reconciled.
 
@@ -492,7 +499,7 @@ def _reconcile_profile(profile: Profile, *, strict: bool, apply: bool) -> Profil
         with connection.cursor() as cur:
             for statement in grant_statements(profile.role, drift):
                 cur.execute(statement)
-            _verify_applied_column_rights(profile)
+            _verify_applied(profile)
     return drift
 
 
@@ -547,23 +554,26 @@ def grant_statements(role: str, drift: ProfileDrift) -> list[str]:
     return revokes + grants
 
 
-def _verify_applied_column_rights(profile: Profile) -> None:
-    """Raise (rolling the apply back) if a restricted table still differs.
+def _verify_applied(profile: Profile) -> None:
+    """Raise (rolling the apply back) if any table's rights still differ.
 
     PostgreSQL only warns when a login may not change a privilege, and REVOKE
     cannot take away what the role holds through PUBLIC or another role."""
-    if not profile.column_rules:
-        return
     left = _role_drift(profile)
-    tables = restricted_tables(profile) & (
-        set(left.revoked) | set(left.granted_columns)
+    # A plain table declared as `schema"."table` always shows as drift: its grant
+    # is held under the bare table name.
+    qualified = {t for t in left.granted if '"."' in t}
+    tables = (
+        (set(left.granted) - qualified)
+        | (set(left.revoked) - {t.rpartition('"."')[2] for t in qualified})
+        | set(left.granted_columns)
     )
     if tables:
         msg = (
-            f"Column rights of role {profile.role} on {', '.join(sorted(tables))} "
+            f"Rights of role {profile.role} on {', '.join(sorted(tables))} "
             "still differ from ALLOWED_MODELS after GRANT / REVOKE; nothing was "
-            "applied. Run as the table owner, and check for "
-            "rights the role holds through PUBLIC, through another role, or on "
+            "applied. Run as the table owner, and check for rights granted by "
+            "another role, held through PUBLIC or another role, or held on "
             "a table of the same name in another schema."
         )
         raise GrantsReconcileError(msg)

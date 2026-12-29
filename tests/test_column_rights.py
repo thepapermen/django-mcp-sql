@@ -67,9 +67,9 @@ def sealed(db):
 
 @pytest.fixture
 def readonly_alias(monkeypatch):
-    """Point the executor's read alias at the test connection. Each read
-    transaction is a savepoint that rolls back, which undoes SET LOCAL ROLE
-    before the audit row is written."""
+    """Point the read alias of the executor and the smoke command at the test
+    connection. Each read transaction is a savepoint that rolls back, which
+    undoes SET LOCAL ROLE before the audit row is written."""
 
     @contextlib.contextmanager
     def atomic(using):
@@ -80,8 +80,9 @@ def readonly_alias(monkeypatch):
     alias = MagicMock(alias="mcp_readonly", cursor=connection.cursor)
     conns = MagicMock(databases={"mcp_readonly": {}})
     conns.__getitem__.return_value = alias
-    monkeypatch.setattr("mcp_sql.executor.connections", conns)
-    monkeypatch.setattr("mcp_sql.executor.transaction", MagicMock(atomic=atomic))
+    for module in ("executor", "management.commands.mcp_sql_smoke"):
+        monkeypatch.setattr(f"mcp_sql.{module}.connections", conns)
+        monkeypatch.setattr(f"mcp_sql.{module}.transaction", MagicMock(atomic=atomic))
 
 
 @pytest.fixture
@@ -176,6 +177,11 @@ class TestResolution:
         with pytest.raises(grants.GrantsReconcileError, match="longer than"):
             grants.readable_columns(use(EXCLUDE))
 
+    def test_table_name_with_a_double_quote_is_refused(self, use, monkeypatch):
+        monkeypatch.setattr(SealedWidget._meta, "db_table", f'public"."{TABLE}')
+        with pytest.raises(grants.GrantsReconcileError, match="double quote"):
+            grants.readable_columns(use(EXCLUDE))
+
     def test_excluding_every_field_is_refused(self, use):
         profile = use((MODEL, {"exclude": ["widget_ptr", "label", "secret", "owner"]}))
         with pytest.raises(grants.GrantsReconcileError, match="no readable column"):
@@ -258,15 +264,36 @@ class TestReconcile:
             call_command("mcp_sql_grants", "--apply", stdout=io.StringIO())
         assert grants.granted_columns(ROLE) == {}  # rolled back
 
-    def test_grant_that_does_nothing_fails_the_apply(self, use, superuser):
+    @pytest.mark.parametrize("entry", [MODEL, EXCLUDE], ids=["plain", "restricted"])
+    def test_grant_that_does_nothing_fails_the_apply(self, use, superuser, entry):
         """PostgreSQL only warns when the login can read a table but not grant on it."""
-        use(EXCLUDE)
+        use(entry)
         execute("CREATE ROLE mcp_not_owner NOLOGIN")
         execute(f"GRANT {ROLE} TO mcp_not_owner")
         execute(f"GRANT SELECT ON {TABLE} TO mcp_not_owner")
         execute("SET LOCAL ROLE mcp_not_owner")
         with pytest.raises(grants.GrantsReconcileError, match="still differ"):
             apply()
+
+    def test_right_granted_by_another_role_fails_the_apply(self, use, superuser):
+        """Our REVOKE does nothing: only who made a grant can take it back."""
+        use(MODEL)
+        execute("CREATE ROLE mcp_grantor NOLOGIN")
+        execute(f"GRANT SELECT ON {WIDGET_TABLE} TO mcp_grantor WITH GRANT OPTION")
+        execute("SET LOCAL ROLE mcp_grantor")
+        execute(f"GRANT SELECT ON {WIDGET_TABLE} TO {ROLE}")
+        execute("RESET ROLE")
+        with pytest.raises(grants.GrantsReconcileError, match=WIDGET_TABLE):
+            apply()
+        assert open_columns() == set()  # rolled back
+
+    def test_plain_table_named_with_its_schema_is_granted(self, use, monkeypatch):
+        """Such a table always shows as drift; that must not fail the apply."""
+        monkeypatch.setattr(SealedWidget._meta, "db_table", f'public"."{TABLE}')
+        use(MODEL)
+        for _ in range(2):
+            apply()
+            assert open_columns() == {*OPEN, "Secret Value"}
 
     def test_failure_halfway_keeps_the_previous_rights(self, use):
         use(MODEL)
@@ -671,6 +698,24 @@ class TestFailClosed:
         apply()
         assert self._run(profile, f"SELECT name FROM {WIDGET_TABLE}").rows == [["n"]]
         assert not check.called
+
+
+class TestSmoke:
+    def test_fails_while_the_executor_refuses(self, use, sealed, readonly_alias):
+        use(MODEL)
+        apply()
+        use(EXCLUDE)
+        with pytest.raises(CommandError, match="refuses every query"):
+            call_command("mcp_sql_smoke", stdout=io.StringIO())
+
+    def test_passes_once_applied(self, use, sealed, readonly_alias):
+        use(EXCLUDE)
+        apply()
+        out = io.StringIO()
+        call_command("mcp_sql_smoke", stdout=out)
+        assert "Read path ok" in out.getvalue()
+        assert "unreadable (pgcode=42501)" in out.getvalue()
+        assert "Write attempt rejected" in out.getvalue()
 
 
 class TestDescribeTable:

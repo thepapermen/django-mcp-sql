@@ -266,8 +266,8 @@ DEFAULTS: dict[str, Any] = {
     #                         add users to it to confer the tier.
     #   ALLOWED_MODELS      — this tier's `app_label.ModelName` whitelist. An
     #                         entry may restrict columns by Django field name:
-    #                         `("app.Model", {"exclude": ["secret"]})` or
-    #                         `("app.Model", {"fields": ["id", "name"]})`.
+    #                         `("app.Model", {"fields": ["id", "name"]})`, or
+    #                         (not recommended) `{"exclude": [...]}`.
     #                         See `docs/architecture.md` "Column rights".
     #   SESSION_CONTEXT     — OPTIONAL dotted path to
     #                         `callable(user, profile) -> Mapping[str, str]

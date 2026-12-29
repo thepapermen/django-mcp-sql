@@ -13,6 +13,7 @@ from mcp_sql.executor import PG_INSUFFICIENT_PRIVILEGE_SQLSTATE
 from mcp_sql.executor import ExecutorMisconfiguredError
 from mcp_sql.executor import pgcode
 from mcp_sql.executor import run_query
+from mcp_sql.executor import verify_column_rights
 from mcp_sql.session import enter_readonly_session
 from mcp_sql.session import session_drift
 
@@ -199,6 +200,11 @@ class Command(BaseCommand):
                     "with sql/role_setup.sql; review session.EXPECTED_SESSION_GUCS."
                 )
                 raise CommandError(msg)
+            try:
+                verify_column_rights(cur, profile)
+            except grants.GrantsReconcileError as exc:
+                msg = f"run_query refuses every query of this profile: {exc}"
+                raise CommandError(msg) from exc
             cur.execute("SELECT 1")
             assert cur.fetchone() == (1,)
             cur.execute(f'SELECT 1 FROM "{table}" LIMIT 1')  # noqa: S608

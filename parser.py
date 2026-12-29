@@ -45,9 +45,13 @@ DENIED_FUNCTIONS_EXACT: frozenset[str] = frozenset(
         "database_to_xml",
         "database_to_xmlschema",
         "database_to_xml_and_xmlschema",
-        # These run SQL text too. The last two are in `tablefunc` and `xml2`.
+        # These run SQL text too. From `crosstab` on: `tablefunc` and `xml2`.
         "ts_stat",
         "ts_rewrite",
+        "crosstab",
+        "crosstab2",
+        "crosstab3",
+        "crosstab4",
         "connectby",
         "xpath_table",
         # Server-state / identity leaks. PG returns version banners, role
@@ -115,7 +119,7 @@ DENIED_FUNCTIONS_PREFIX: tuple[str, ...] = (
     "lo_",
     "pg_",
     "has_",
-    "crosstab",
+    "crosstab_",
 )
 # Set-returning functions (SRFs). In a FROM clause these are caught by the
 # empty-name `exp.Table` guard in `_check_tables`; in the PROJECTION they are
@@ -152,9 +156,6 @@ DENIED_SRF_FUNCTIONS: frozenset[str] = frozenset(
     }
 )
 _ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
-
-# Honest queries settle in one or two passes of `render_checked`.
-_MAX_RENDER_PASSES = 4
 
 SYSTEM_SCHEMAS: frozenset[str] = frozenset({"pg_catalog", "information_schema"})
 
@@ -304,19 +305,19 @@ def render_checked(
 
     sqlglot writes some string arguments back without their quotes
     (`DATE_BIN(a, b, 'x); RESET ROLE; ...')`), so a harmless string becomes SQL.
-    The written text therefore goes through every check again, until reading and
-    writing it changes nothing."""
+    The written text therefore goes through every check again, and exactly that
+    text runs: writing it once more could change it again. Our own LIMIT is left
+    out of the check (older sqlglot cannot read one after `ROLLUP (...)`) and
+    goes on its own line, where a trailing comment cannot swallow it."""
     sql = _to_sql(ast, limit=limit)
-    for _ in range(_MAX_RENDER_PASSES):
-        checked = parse_and_validate(
-            sql, allowed_tables=allowed_tables, ban_select_star=ban_select_star
-        )
-        again = _to_sql(checked.ast, limit=limit)
-        if again == sql:
-            return sql
-        sql = again
-    msg = "SQL changes its meaning when rewritten; use a simpler form"
-    raise QueryRejectedError(OutcomeReason.PARSE_ERROR, msg)
+    body, sep, _ = sql.rpartition(f" LIMIT {limit}")
+    if not sep or body + sep != sql:
+        msg = "SQL cannot be rewritten safely; use a simpler form"
+        raise QueryRejectedError(OutcomeReason.PARSE_ERROR, msg)
+    parse_and_validate(
+        body, allowed_tables=allowed_tables, ban_select_star=ban_select_star
+    )
+    return f"{body}\nLIMIT {limit}"
 
 
 def extract_limit(ast: exp.Query) -> int | None:
@@ -532,10 +533,13 @@ def _check_no_denied_functions(ast: exp.Query) -> None:
     falls back to the `name` attribute.
 
     PostgreSQL also reads `(value).name` as the call `name(value)`. sqlglot
-    has a `Dot` for it, not a `Func`, so those names are checked as well.
+    has a `Dot` for it, not a `Func`, so those names are checked as well. A
+    type name with its schema (`x::public.has_flag`) is a `Dot` too, not a call.
     """
     for dot in ast.find_all(exp.Dot):
-        if isinstance(dot.expression, exp.Identifier):
+        if isinstance(dot.expression, exp.Identifier) and not isinstance(
+            dot.parent, exp.DataType
+        ):
             _check_function_name(dot.expression.name.lower())
     for func in ast.find_all(exp.Func):
         # Set-returning / table functions used in the PROJECTION (not FROM)
@@ -567,8 +571,7 @@ def _check_no_denied_functions(ast: exp.Query) -> None:
         name = (
             (func.name if isinstance(func, exp.Anonymous) else func.sql_name()) or ""
         ).lower()
-        if name:
-            _check_function_name(name)
+        _check_function_name(name)
 
 
 def _check_function_name(name: str) -> None:

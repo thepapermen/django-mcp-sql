@@ -197,7 +197,8 @@ def _validate_model_entry(where: str, entry: Any) -> str:
         if not isinstance(rule, Mapping) or list(rule) not in (["fields"], ["exclude"]):
             msg = (
                 f"{where} entry {entry!r} must have exactly one of 'fields' or "
-                f"'exclude', as in ('app_label.ModelName', {{'exclude': ['secret']}})"
+                f"'exclude', as in "
+                f"('app_label.ModelName', {{'fields': ['id', 'name']}})"
             )
             raise ImproperlyConfigured(msg)
         ((option, names),) = rule.items()

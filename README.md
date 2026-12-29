@@ -295,9 +295,8 @@ MCP_SQL = {
             "GROUP_NAME": "mcp_sql_users",
             "ALLOWED_MODELS": [
                 "auth.Permission",  # your real whitelist goes here
-                # Hide some columns of a table (enforced by PostgreSQL column
-                # grants; see docs/architecture.md "Column rights"):
-                # ("your_app.Customer", {"exclude": ["tax_number"]}),
+                # Expose only some columns of a table (enforced by PostgreSQL
+                # column grants; see docs/architecture.md "Column rights"):
                 # ("your_app.Account", {"fields": ["id", "name"]}),
             ],
             # "SESSION_CONTEXT": "your_app.scoping.context",  # optional per-row hook
