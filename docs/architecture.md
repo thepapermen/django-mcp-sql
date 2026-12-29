@@ -243,9 +243,11 @@ PostgreSQL's reading of the query, not on another project's.
   the gate would have to know every place a column can come from; in review, two
   missed ones (a column behind `(r).*`, with `BAN_SELECT_STAR` off, and `column1` of
   a bare `VALUES`) each let a query run `current_setting`. `x.name` can only pass a whole row. Write `x.name`.
-- **An unqualified table is the one in `public`.** With a `db_table` in another
-  schema (`analytics"."widget`), queries must name the schema. With tables found
-  through a `search_path`, only the unqualified name is accepted.
+- **An unqualified table counts as the one in `public`.** With a `db_table` in
+  another schema (`analytics"."widget`), queries must name the schema. With tables
+  found through a `search_path`, only the unqualified name is accepted. The gate does
+  not set `search_path`: by PostgreSQL's default, a table in a schema named like the
+  read role would come before the one in `public`, so create no such schema.
 - **Very deep queries are refused** by libpg_query's own check, which depends on the
   thread's stack: `1+1+…` may have about 5,000 terms at 8 MiB and 2,000 at 1 MiB.
   protobuf's limit of 100 messages would stop a chain of about 45 operators, so
