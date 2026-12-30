@@ -1,6 +1,7 @@
-# Keeps the actions in .github/workflows current. They are pinned to commits, so
-# without this they would never get a fix. The cooldown leaves a week for a
-# hijacked release to be noticed before it is proposed here.
+# Everything pinned in this repository that would otherwise never get a fix. The
+# cooldown leaves a week for a hijacked release to be noticed before it is
+# proposed here. postgast is left out on purpose: raising it needs an audit
+# (docs/architecture.md, "Why postgast is pinned to one version").
 version: 2
 
 updates:
@@ -12,4 +13,38 @@ updates:
       default-days: 7
     groups:
       actions:
+        patterns: ["*"]
+
+  - package-ecosystem: pre-commit
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      hooks:
+        patterns: ["*"]
+
+  # The tools that build a release.
+  - package-ecosystem: pip
+    directory: /.github/build-tools
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      build-tools:
+        patterns: ["*"]
+
+  # The example's lock file.
+  - package-ecosystem: uv
+    directory: /example
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    ignore:
+      - dependency-name: postgast
+    groups:
+      example:
         patterns: ["*"]
