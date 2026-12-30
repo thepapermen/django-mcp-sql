@@ -767,4 +767,5 @@ class TestErrorTextHidesTheColumn:
         sql = f"SELECT label + 1 AS v FROM {TABLE}"
         result = run_query(user=UserFactory(), profile=self.profile, raw_sql=sql)
 
-        assert "HINT:  No operator matches" in result.error
+        assert "LINE 1:" in result.error
+        assert "HINT:" in result.error

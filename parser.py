@@ -45,6 +45,7 @@ NAME_LOOKUP_TYPES: frozenset[str] = frozenset(
         "aclitem",
         "regclass",
         "regcollation",
+        "regdatabase",  # PostgreSQL 19
         "regnamespace",
         "regoper",
         "regoperator",
@@ -114,6 +115,14 @@ DENIED_FUNCTIONS_EXACT: frozenset[str] = frozenset(
         *(t + end for t in NAME_LOOKUP_TYPES for end in ("", "in", "out", "send")),
         *(start + t for t in NAME_LOOKUP_TYPES for start in ("_", "to_")),
         "to_regtypemod",
+        # Take the number of any function; errors show its name, or its whole body.
+        "fmgr_c_validator",
+        "fmgr_internal_validator",
+        "fmgr_sql_validator",
+        "plperl_validator",
+        "plperlu_validator",
+        "plpgsql_validator",
+        "plpython3_validator",
         # Take the number of any type.
         "array_in",
         "domain_in",

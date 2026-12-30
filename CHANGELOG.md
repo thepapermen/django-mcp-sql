@@ -51,7 +51,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 - **PostgreSQL's error text could name a column excluded with `fields` / `exclude`**:
   in the hint for a misspelt column, for a `NATURAL JOIN`, and for `GROUP BY` with
   `BAN_SELECT_STAR` off. The agent no longer gets those names, nor the login when the
-  connection fails, nor the remote query of a foreign table; the audit row does.
+  connection fails, nor the remote query of a foreign table, nor the SQL inside a
+  function; the audit row does.
 - An unexpected error in the parser or the driver, such as for a JSON number of 5,000
   digits, now leaves an audit row and an ERROR log entry before it is raised.
 - A query containing NUL or a lone UTF-16 surrogate now leaves an audit row.

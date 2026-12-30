@@ -700,10 +700,15 @@ def _agent_error(exc: BaseException, profile: Profile) -> str:
             return getattr(diag, "message_primary", None) or "No such column"
         if code in COLUMN_NAMING_ERRORS:
             return COLUMN_NAMING_ERRORS[code]
-    text = str(exc)
-    if context := getattr(diag, "context", None):  # always the last part
-        text = text.partition(context)[0].rpartition("\n")[0]
-    return text
+    if diag and (diag.context or diag.internal_query):
+        # Both show SQL that is not the agent's; so does `LINE` with the second.
+        parts = {
+            "": diag.message_primary,
+            "DETAIL:  ": diag.message_detail,
+            "HINT:  ": diag.message_hint,
+        }
+        return "\n".join(label + text for label, text in parts.items() if text)
+    return str(exc)
 
 
 def _classify_db_error(exc: BaseException) -> OutcomeReason:

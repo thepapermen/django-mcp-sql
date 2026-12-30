@@ -268,13 +268,14 @@ PostgreSQL's reading of the query, not on another project's.
   composite type whose name is guessed; an allowed table with a `regclass` or similar
   column, whose type a query can borrow; functions of extensions, or your own, that
   look up names.
-- **PostgreSQL's error text can tell names too.** The agent gets it without its
-  `CONTEXT`, which shows the remote query of a foreign table, and a failed connection
-  without host and login. For a profile with `fields` / `exclude`, three errors come
-  without the names of columns: a misspelt column (only the hint is dropped), an
-  ambiguous one, and one missing from `GROUP BY`. The audit row keeps the full text.
-  Not covered: the type of an excluded column, as in `operator does not exist:
-  my_enum + integer`.
+- **PostgreSQL's error text can tell names too.** The agent gets it without `CONTEXT`
+  and `QUERY`, which show the remote query of a foreign table and the SQL inside a
+  function, and a failed connection without host and login. For a profile with
+  `fields` / `exclude`, three errors come without the names of columns: a misspelt
+  column (only the hint is dropped), an ambiguous one, and one missing from
+  `GROUP BY`. The audit row keeps the full text. Not covered: the type of an excluded
+  column, as in `operator does not exist: my_enum + integer`; the table or schema at
+  which a query inside a function of your own fails.
 - **An unqualified table counts as the one in `public`.** With a `db_table` in
   another schema (`analytics"."widget`), queries must name the schema. With tables
   found through a `search_path`, only the unqualified name is accepted. The gate does

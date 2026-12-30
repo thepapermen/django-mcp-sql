@@ -42,7 +42,14 @@ def run(db, readonly_alias):
             CREATE TABLE app.point (zz_secret text);
             CREATE TABLE "a""b" (zz_secret text);
             CREATE FUNCTION to_region(text) RETURNS text LANGUAGE sql AS 'SELECT $1';
+            CREATE FUNCTION email_validator(text) RETURNS text
+                LANGUAGE sql AS 'SELECT $1';
             CREATE FUNCTION holder(text) RETURNS text LANGUAGE sql AS 'SELECT $1';
+            CREATE FUNCTION locked() RETURNS int LANGUAGE plpgsql
+                AS 'BEGIN RETURN 1; END';
+            REVOKE EXECUTE ON FUNCTION locked() FROM PUBLIC;
+            CREATE FUNCTION reads_closed() RETURNS int LANGUAGE plpgsql
+                AS 'BEGIN RETURN (SELECT 1 AS zz_inner FROM closed.t); END';
             CREATE FUNCTION failing(int) RETURNS int LANGUAGE plpgsql
                 AS 'BEGIN RAISE ''no'' USING HINT = ''why''; END';
             CREATE FUNCTION _norm(text) RETURNS text LANGUAGE sql AS 'SELECT $1';
@@ -130,10 +137,14 @@ def test_name_lookup_type_in_every_form(run, name):
     [
         "domain_in",
         "enum_in",
+        "fmgr_c_validator",
+        "fmgr_internal_validator",
+        "fmgr_sql_validator",
         "getpgusername",
         "makeaclitem",
         "multirange_in",
         "obj_description",
+        "plpgsql_validator",
         "range_in",
         "shobj_description",
         "to_regtypemod",
@@ -162,6 +173,7 @@ def test_a_table_and_no_type_get_the_same_answer(run):
         ("'{a}'::_text", "['a']"),
         ("to_tsvector('english'::regconfig, 'cats')::text", "'cat':1"),
         ("to_region('eu')", "eu"),
+        ("email_validator('x')", "x"),
         ("_norm('x')", "x"),
         ("lower('X')", "x"),  # there is a table of that name
         ("holder('x')", "x"),  # and a composite type
@@ -228,6 +240,24 @@ def test_error_comes_without_its_context(run):
 
     assert result.error.splitlines() == ["no", "HINT:  why"]
     assert "PL/pgSQL function" in MCPQueryLog.objects.get().error
+
+
+def test_error_comes_without_the_sql_inside_a_function(run):
+    result = run("SELECT reads_closed() AS v")
+
+    assert result.error == "permission denied for schema closed"
+    assert "zz_inner" in MCPQueryLog.objects.get().error
+
+
+def test_every_name_lookup_type_of_the_server_is_known(db):
+    with connection.cursor() as cur:
+        cur.execute(
+            "SELECT typname FROM pg_type WHERE typname ~ '^reg'"
+            " AND typnamespace = 'pg_catalog'::regnamespace"
+        )
+        found = {name for (name,) in cur.fetchall()}
+
+    assert found - NAME_LOOKUP_TYPES == {"regconfig", "regdictionary"}
 
 
 def test_failed_connection_does_not_tell_the_login(run, monkeypatch):
