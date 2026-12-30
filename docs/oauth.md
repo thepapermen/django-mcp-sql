@@ -991,8 +991,10 @@ control so none is a live exposure:
   expiry and old `MCPQueryLog` / `MCPAuthRejectionLog` rows are not
   auto-pruned. Negligible DB load until the cohort grows substantially.
 - **A consent form changed by hand** by the signed-in user can still end in a 500
-  (an unknown client, a `nonce` over 255 characters) or, with Cancel, redirect to an
-  address of their choice. It needs their own CSRF token, so nobody else can send it.
+  (an unknown client) or, with Cancel, redirect to an address of their choice. It needs
+  their own CSRF token, so nobody else can send it.
+- **A `nonce` over 255 characters** in the authorization link ends in a 500 when the
+  user approves. No code is issued.
 - **"Application bound to creating user" (full anti-phishing defense).** The
   consent screen (see [Every client requires
   consent](#every-client-requires-consent)) converts the silent-GET

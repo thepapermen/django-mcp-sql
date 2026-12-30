@@ -93,8 +93,9 @@ def note_password_change(
     ):
         return
     stored = User._base_manager.using(using).filter(pk=key)
-    if stored.exclude(password=instance.password).exists():
-        instance._mcp_sql_new_password = instance.password
+    old_password = stored.values_list("password", flat=True).first()
+    if old_password != instance.password:
+        instance._mcp_sql_old_password = old_password
 
 
 @receiver(post_save)
@@ -106,10 +107,10 @@ def revoke_mcp_tokens_on_password_change(
     A login that upgrades the stored hash is a change too: once per user after the
     hasher or its iterations change. `QuerySet.update()` and raw SQL send no signal.
     """
-    # The value and not a flag: another receiver may save the user again before this
-    # one runs, and a save that failed must not count later.
-    new_password = instance.__dict__.pop("_mcp_sql_new_password", None)
-    if new_password is None or new_password != instance.password:
+    # Compared once more: a save that failed must not count later. Other receivers may
+    # hash the password in between, or save the user again before this one runs.
+    old_password = instance.__dict__.pop("_mcp_sql_old_password", None)
+    if old_password is None or old_password == instance.password:
         return
     changed_at = timezone.now()
     transaction.on_commit(

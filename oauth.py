@@ -295,8 +295,8 @@ class MCPOAuth2Validator(OAuth2Validator):
         DOT checks the password before it refuses the grant, and answered a right
         and a wrong one differently: anyone could test passwords.
         """
-        if is_mcp_application_name(client.name) or not client.allows_grant_type(
-            client.GRANT_PASSWORD
+        if is_mcp_application_name(client.name) or not self.validate_grant_type(
+            client.client_id, "password", client, request
         ):
             return False
         return super().validate_user(

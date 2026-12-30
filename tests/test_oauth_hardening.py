@@ -18,6 +18,7 @@ from django.contrib.auth.hashers import make_password
 from django.db import connections
 from django.db import transaction
 from django.db.models.signals import post_save
+from django.db.models.signals import pre_save
 from django.test import Client
 from django.test.client import BOUNDARY
 from django.test.client import MULTIPART_CONTENT
@@ -295,6 +296,22 @@ class TestPasswordGrant:
     def test_does_not_tell_whether_the_password_is_right(self, client, user, name):
         if not Application.objects.filter(name=name).exists():
             _application(name)
+        right = self._answer(client, user, PASSWORD, name)
+        assert right == self._answer(client, user, "wrong", name)
+        assert right[0] == HTTPStatus.BAD_REQUEST
+
+    @pytest.mark.parametrize("name", ["mcp-sql", "the project's own app"])
+    def test_password_client_that_may_not_sign_in(self, client, user, settings, name):
+        """An MCP client whose row was changed, or the grant is off for everyone."""
+        if name != "mcp-sql":
+            settings.OAUTH2_PROVIDER = {
+                **settings.OAUTH2_PROVIDER,
+                "COMPLIANT_BCP_RFC9700_PASSWORD_GRANT": True,
+            }
+        Application.objects.filter(name=name).delete()
+        application = _application(name)
+        application.authorization_grant_type = Application.GRANT_PASSWORD
+        application.save()
         right = self._answer(client, user, PASSWORD, name)
         assert right == self._answer(client, user, "wrong", name)
         assert right[0] == HTTPStatus.BAD_REQUEST
@@ -694,16 +711,31 @@ class TestPasswordChange:
         assert self._alive(token)
         assert not MCPAuthRejectionLog.objects.exists()
 
+    def test_a_receiver_that_hashes_the_password(self, mcp_user, token):
+        def hash_it(instance, **kwargs):
+            if instance.password == PASSWORD:
+                instance.set_password(PASSWORD)
+
+        pre_save.connect(hash_it, weak=False, sender=type(mcp_user))
+        try:
+            mcp_user.password = PASSWORD
+            mcp_user.save()
+        finally:
+            pre_save.disconnect(hash_it, sender=type(mcp_user))
+        assert mcp_user.check_password(PASSWORD)
+        assert not self._alive(token)
+
     @pytest.mark.parametrize("fields", [None, ["password"]])
+    @pytest.mark.parametrize("fields_again", [None, ["first_name"]])
     def test_a_receiver_that_saves_the_user_again(
-        self, monkeypatch, mcp_user, token, fields
+        self, mcp_user, token, fields, fields_again
     ):
         """Before ours: a project's `models.py` is imported before our `ready()`."""
 
         def save_again(instance, **kwargs):
             if instance.first_name != "Again":
                 instance.first_name = "Again"
-                instance.save(update_fields=["first_name"])
+                instance.save(update_fields=fields_again)
 
         post_save.connect(save_again, weak=False, sender=type(mcp_user))
         try:
