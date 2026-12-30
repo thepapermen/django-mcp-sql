@@ -48,6 +48,7 @@ from django.template.response import TemplateResponse
 from django.urls import path
 from django.utils import timezone
 from mcp_sql.conf import mcp_sql_settings
+from mcp_sql.conf import volume_alert_thresholds
 from mcp_sql.models import MCPAuthRejectionLog
 from mcp_sql.models import MCPQueryLog
 from oauth2_provider.models import AccessToken
@@ -178,6 +179,7 @@ class MCPQueryLogAdmin(_ReadOnlyModelAdmin):
                 (label, now - timedelta(seconds=seconds), now)
                 for label, seconds in _USAGE_WINDOWS
             ]
+        rows = _usage_rows(periods)
         return TemplateResponse(
             request,
             "admin/mcp_sql/usage_summary.html",
@@ -189,7 +191,9 @@ class MCPQueryLogAdmin(_ReadOnlyModelAdmin):
                 "month": period[0] if period else "",
                 "period_labels": [label for label, _start, _end in periods],
                 "col_count": len(periods) * 5 + 1,
-                "rows": _usage_rows(periods),
+                "rows": rows,
+                "alerts": _alerts(),
+                "sizes": _sizes([row["cells"][-1] for row in rows]),
             },
         )
 
@@ -235,6 +239,49 @@ def _last_months(now):
     today = timezone.localtime(now) if settings.USE_TZ else now
     latest = today.year * 12 + today.month - 1
     return [f"{n // 12}-{n % 12 + 1:02}" for n in range(latest, latest - 12, -1)]
+
+
+def _alerts():
+    """The alert thresholds as a table: a column per window, None where one is off."""
+    thresholds = volume_alert_thresholds()
+    windows = sorted(
+        {window for by_window in thresholds.values() for window in by_window}
+    )
+    return {
+        "windows": [
+            f"{window}s" if window % 3600 else f"{window // 3600}h"
+            for window in windows
+        ],
+        "measures": [
+            (measure, [by_window.get(window) for window in windows])
+            for measure, by_window in thresholds.items()
+        ],
+    }
+
+
+def _sizes(cells):
+    """What the bytes thresholds are in rows and pages, to two significant digits.
+
+    `cells` are the users' totals of one period. Their average row is the best
+    comparison, because rows differ much between installs."""
+    returned = sum(cell["rows"] for cell in cells)
+    if returned:
+        average = max(1, round(sum(cell["bytes"] for cell in cells) / returned))
+        row = f"Your average row ({average:,} bytes)"
+    else:
+        average, row = 50, "Short rows: a few numbers, a code, a date"
+    amounts = sorted(volume_alert_thresholds()["bytes"].values()) or [1024 * 1024]
+    return {
+        "amounts": amounts,
+        "comparisons": [
+            (label, [float(f"{amount / each:.2g}") for amount in amounts])
+            for label, each in (
+                (row, average),
+                ("Contacts: name, e-mail, phone, address", 125),
+                ("Pages of text", 2000),
+            )
+        ],
+    }
 
 
 def _usage_rows(periods):

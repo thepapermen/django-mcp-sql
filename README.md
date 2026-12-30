@@ -140,6 +140,30 @@ last 1h / 24h / 7d or a calendar month). The package emits `logger.error` only â
 `LoggingIntegration(event_level=logging.ERROR)` to receive these as events;
 the package itself never imports `sentry_sdk`.
 
+When you get an alert, with the defaults:
+
+| Per user | 1 hour | 24 hours |
+|---|---|---|
+| Allowed queries | 50 | 150 |
+| Rejected queries | 50 | 150 |
+| Returned rows | 500 | 1,500 |
+| Returned data | 128 KB | 384 KB |
+
+An alert never blocks anyone. A lot of data in few rows means long texts, or many
+records packed into one row. To change a limit, set that measure in
+`VOLUME_ALERT_THRESHOLDS`; `{}` as its value turns it off.
+
+How much data is that?
+
+| About | 128 KB | 384 KB |
+|---|---|---|
+| Short rows: a few numbers, a code, a date | 2,600 | 7,900 |
+| Contacts: name, e-mail, phone, address | 1,000 | 3,100 |
+| Pages of text | 66 | 200 |
+
+These are estimates. The usage summary shows both tables for your own limits and the
+average row that your users get.
+
 ## Security model â€” prompt injection & untrusted data
 
 > [!WARNING]

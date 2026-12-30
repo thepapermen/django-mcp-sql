@@ -15,7 +15,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   than those in the README, raise them, or a few normal queries will alert. Alerts need
   Redis or Memcached as the cache.
 - The admin usage summary shows returned rows and bytes per user, and can show a
-  calendar month. Queries that failed before this release have no byte count.
+  calendar month. Below it: the alert limits, and how many rows or pages of text they
+  are. Queries that failed before this release have no byte count.
 
 ### Changed
 

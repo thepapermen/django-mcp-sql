@@ -1,9 +1,11 @@
 """Tests for the read-only mcp_sql audit admins + the usage-summary view."""
 
+import re
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from http import HTTPStatus
+from pathlib import Path
 
 import pytest
 from django.contrib import admin as django_admin
@@ -175,6 +177,66 @@ class TestUsageSummaryView:
             ["2026-02", "2026-01", "2025-12"],
             "2025-03",
         )
+
+    def _set_alerts(self, settings, thresholds):
+        settings.MCP_SQL = {
+            **settings.MCP_SQL,
+            "VOLUME_ALERT_THRESHOLDS": thresholds,
+        }
+
+    def test_explains_your_limits_in_your_rows(
+        self, admin_client, mcp_mfa_on, settings
+    ):
+        self._set_alerts(settings, {"allowed": {}, "bytes": {90: 2048}})
+        for rows, size in ((30, 600), (10, 1000), (None, None)):
+            MCPQueryLog.objects.create(
+                user=UserFactory(),
+                decision=MCPQueryLog.DECISION_ALLOWED,
+                raw_sql="SELECT 1",
+                started_at=timezone.now(),
+                row_count=rows,
+                result_bytes=size,
+            )
+        resp = admin_client.get(self._url())
+        assert resp.context["alerts"] == {
+            "windows": ["90s", "1h", "24h"],
+            "measures": [
+                ("allowed", [None, None, None]),
+                ("rejected", [None, 50, 150]),
+                ("rows", [None, 500, 1_500]),
+                ("bytes", [2048, None, None]),
+            ],
+        }
+        assert resp.context["sizes"] == {
+            "amounts": [2048],
+            "comparisons": [
+                ("Your average row (40 bytes)", [51]),  # 1,600 bytes in 40 rows
+                ("Contacts: name, e-mail, phone, address", [16]),
+                ("Pages of text", [1]),
+            ],
+        }
+
+    def test_all_alerts_off(self, admin_client, mcp_mfa_on, settings):
+        off = {"allowed": {}, "rejected": {}, "rows": {}, "bytes": {}}
+        self._set_alerts(settings, off)
+        resp = admin_client.get(self._url())
+        assert "All alerts are off." in resp.content.decode()
+        assert resp.context["sizes"]["amounts"] == [1024 * 1024]
+
+    def test_readme_has_the_page_s_numbers(self, admin_client, mcp_mfa_on, settings):
+        self._set_alerts(settings, {})
+        html = admin_client.get(self._url()).content.decode().replace("\xa0", " ")
+        page = [
+            re.findall(r"<t[dh]>\s*(.*?)\s*</t[dh]>", row)
+            for row in re.findall(r"<tr>(.*?)</tr>", html, re.S)
+        ]
+        readme = (Path(__file__).parent.parent / "README.md").read_text()
+        section = readme[readme.index("When you get an alert") :]
+        tables = section[: section.index("These are estimates.")]
+        for line in re.findall(r"^\| (.*) \|$", tables, re.M):
+            cells = line.replace(" KB", ".0 KB").split(" | ")
+            cells = [{"1 hour": "1h", "24 hours": "24h"}.get(c, c) for c in cells]
+            assert cells in page
 
     def test_changelist_links_to_summary(self, admin_client, mcp_mfa_on):
         resp = admin_client.get(reverse("admin:mcp_sql_mcpquerylog_changelist"))

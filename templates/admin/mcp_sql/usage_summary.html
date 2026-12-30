@@ -13,13 +13,7 @@
 {% block content %}
   <p>
     Per user: queries, and the rows and bytes that <code>run_query</code> returned,
-    after all limits. One row can hold many aggregated records; bytes shows those.
-    Tool surfaces and metadata tools count as queries only.
-  </p>
-  <p>
-    Use this to tune <code>MCP_SQL["VOLUME_ALERT_THRESHOLDS"]</code>. The alerts
-    never block, and their windows start at each user's first query, so their
-    counts can differ from the ones here.
+    after all limits. Tool surfaces and metadata tools count as queries only.
   </p>
   <form method="get">
     <label for="month">Period:</label>
@@ -66,11 +60,65 @@
       {% endfor %}
     </tbody>
   </table>
-  <p>
-    <strong>How much is that?</strong> 1 MB is about 20,000 short rows (a few
-    numbers, a code and a date), or 8,000 people with name, e-mail, phone and
-    address, or 500 pages of text. 1 KB is about 20 such rows, 8 people or half a
-    page. One byte is about one character; in alphabets such as Greek or Cyrillic
-    a letter takes two, so halve the text.
-  </p>
+  <h2>When you get an alert</h2>
+  {% if alerts.windows %}
+    <table>
+      <thead>
+        <tr>
+          <th>Per user</th>
+          {% for window in alerts.windows %}<th>{{ window }}</th>{% endfor %}
+        </tr>
+      </thead>
+      <tbody>
+        {% for measure, thresholds in alerts.measures %}
+          <tr>
+            <td>
+              {% if measure == "rows" %}
+                Returned rows
+              {% elif measure == "bytes" %}
+                Returned data
+              {% else %}
+                {{ measure|capfirst }} queries
+              {% endif %}
+            </td>
+            {% for threshold in thresholds %}
+              <td>
+                {% if threshold is None %}
+                  off
+                {% elif measure == "bytes" %}
+                  {{ threshold|filesizeformat }}
+                {% else %}
+                  {{ threshold|floatformat:"0g" }}
+                {% endif %}
+              </td>
+            {% endfor %}
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    <p>
+      An alert never blocks anyone. A lot of data in few rows means long texts, or many
+      records packed into one row.
+    </p>
+  {% else %}
+    <p>All alerts are off.</p>
+  {% endif %}
+  <h2>How much data is that?</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>About</th>
+        {% for amount in sizes.amounts %}<th>{{ amount|filesizeformat }}</th>{% endfor %}
+      </tr>
+    </thead>
+    <tbody>
+      {% for label, counts in sizes.comparisons %}
+        <tr>
+          <td>{{ label }}</td>
+          {% for count in counts %}<td>{{ count|floatformat:"-1g" }}</td>{% endfor %}
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <p>These are estimates.</p>
 {% endblock content %}
