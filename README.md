@@ -433,7 +433,7 @@ the package (importable consumers find them under `mcp_sql/docs/`):
 
 ## Compatibility
 
-- **Python**: 3.11–3.13
+- **Python**: 3.11–3.15
 - **Postgres**: 14+ recommended (uses `pg_has_role`, `information_schema.role_table_grants`, `SET LOCAL ROLE`, `CREATE OR REPLACE VIEW` — all of which work on earlier versions, but the test matrix runs on 14+).
 
 ### Supported combinations
@@ -446,17 +446,21 @@ DRF:
 | Django  | Python      | DRF (supported) | django-oauth-toolkit |
 |---------|-------------|-----------------|----------------------|
 | 4.2 LTS | 3.11, 3.12  | 3.14 – 3.17     | 3.4 (3.4.1+)         |
-| 5.2 LTS | 3.11 – 3.13 | 3.15 – 3.17     | 3.4 (3.4.1+)         |
-| 6.0     | 3.12, 3.13  | 3.17            | 3.4 (3.4.1+)         |
+| 5.2 LTS | 3.11 – 3.14 | 3.15 – 3.18     | 3.4 (3.4.1+)         |
+| 6.0     | 3.12, 3.13  | 3.17, 3.18      | 3.4 (3.4.1+)         |
+| 6.1     | 3.12 – 3.15 | 3.18            | 3.4 (3.4.1+)         |
 
 - The DRF floor is **3.14** — the lowest we support, i.e. what a legacy
   Django 4.2 app is likely already pinning. Each Django line has its own DRF
-  minimum (5.x from 3.15, 6.0 from 3.17). A fresh `pip install` always
-  resolves the **newest** in-range DRF (3.17) for whatever Django you run; the
+  minimum (5.x from 3.15, 6.0 from 3.17, 6.1 from 3.18). A fresh `pip install` always
+  resolves the **newest** in-range DRF for whatever Django you run; the
   older DRF columns matter only when adopting the package into an app that
   already pins one.
+- **Django 6.1 needs PostgreSQL 15** or later.
 - **Django 6.0 drops Python 3.11**; **Django 4.2 has no Python 3.13** — hence
   the ragged Python columns.
+- **Django 6.2** (planned for April 2027) may be installed: the test suite runs on its
+  development branch. A change before its release can still break something.
 - `django-oauth-toolkit`, `mcp`, `postgast`, `a2wsgi`, and `pydantic` are not
   Django-version-coupled within their declared ranges.
 

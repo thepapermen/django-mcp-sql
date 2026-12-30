@@ -17,6 +17,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 - **An alert on tool-surface calls, on by default**: `"tool_calls"` in the same setting,
   100 an hour and 300 a day per user, over all surfaces. It also counts calls that
   `CALL_LIMIT` refused. Alert only; what a tool returns is not measured.
+- **Django 6.1 and Python 3.14 and 3.15 are supported.** Django 6.1 itself needs
+  PostgreSQL 15 and Django REST framework 3.18. Django 6.2 may be installed as
+  soon as it is out: the tests run on its development branch. Its new password-hash
+  iterations will cost each user one reconnect (see "Changed").
 - **Audit rows name the OAuth client**: `MCPQueryLog.application_name`, shown and
   searchable in the admin (`MCPAuthRejectionLog` had it already). Migration `0015`; rows
   from before it have NULL. A client that registers itself with a name gets it at the end
