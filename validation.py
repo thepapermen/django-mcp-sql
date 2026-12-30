@@ -108,10 +108,6 @@ class McpSqlSettings(TypedDict):
     PROFILES: dict[str, ProfileEntry]
     BAN_SELECT_STAR: bool
     LIMITS: McpSqlLimits
-    # `{decision: {window_seconds: threshold}}` — per-user volume tripwires.
-    # `decision` keys mirror `MCPQueryLog.DECISION_*` ("allowed"/"rejected");
-    # the value-level checks below enforce that closed set.
-    VOLUME_ALERT_THRESHOLDS: dict[str, dict[int, int]]
     BAD_TOKEN_IP_THRESHOLD: int
     BAD_TOKEN_IP_WINDOW_SECONDS: int
     # Optional: have in-package defaults in `mcp_sql.conf.DEFAULTS`.
@@ -125,6 +121,9 @@ class McpSqlSettings(TypedDict):
     APPLICATION_NAME_PREFIX: NotRequired[str]
     SCOPE: NotRequired[str]
     DB_ALIAS: NotRequired[str]
+    # `{measure: {window_seconds: threshold}}`: "allowed" / "rejected" queries,
+    # returned "rows" / "bytes". Absent measure = default, `{}` = off.
+    VOLUME_ALERT_THRESHOLDS: NotRequired[dict[str, dict[int, int]]]
     # Opt-in cloud clients. Empty / absent = feature off.
     CLOUD_CLIENTS: NotRequired[list[CloudClientEntry]]
     # Opt-in tool surfaces, keyed by surface name. Empty / absent = off.
@@ -145,31 +144,30 @@ _PG_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 # `decision` keys mirror `MCPQueryLog.DECISION_*`; hardcoded so this validator
 # stays model-free (it runs at `ready()` purely on the settings dict).
-_VALID_VOLUME_DECISIONS = frozenset({"allowed", "rejected"})
+_VOLUME_MEASURES = frozenset({"allowed", "rejected", "rows", "bytes"})
 
 
 def _validate_volume_alert_thresholds(
     thresholds: Mapping[str, Mapping[int, int]],
 ) -> None:
-    """Each key is a `MCPQueryLog.decision`; each maps window-seconds → a
-    positive threshold. Both window keys and thresholds must be positive."""
-    for decision, windows in thresholds.items():
-        if decision not in _VALID_VOLUME_DECISIONS:
+    """Each key is a measure and maps window-seconds → threshold, both positive."""
+    for measure, windows in thresholds.items():
+        if measure not in _VOLUME_MEASURES:
             msg = (
-                f"MCP_SQL.VOLUME_ALERT_THRESHOLDS key {decision!r} must be one "
-                f"of {sorted(_VALID_VOLUME_DECISIONS)}"
+                f"MCP_SQL.VOLUME_ALERT_THRESHOLDS key {measure!r} must be one "
+                f"of {sorted(_VOLUME_MEASURES)}"
             )
             raise ImproperlyConfigured(msg)
         for window, threshold in windows.items():
             if window <= 0:
                 msg = (
-                    f"MCP_SQL.VOLUME_ALERT_THRESHOLDS[{decision!r}] window "
+                    f"MCP_SQL.VOLUME_ALERT_THRESHOLDS[{measure!r}] window "
                     f"{window} must be a positive number of seconds"
                 )
                 raise ImproperlyConfigured(msg)
             if threshold <= 0:
                 msg = (
-                    f"MCP_SQL.VOLUME_ALERT_THRESHOLDS[{decision!r}][{window}] "
+                    f"MCP_SQL.VOLUME_ALERT_THRESHOLDS[{measure!r}][{window}] "
                     f"threshold {threshold} must be positive"
                 )
                 raise ImproperlyConfigured(msg)
@@ -705,7 +703,7 @@ def validate_mcp_sql_settings(cfg: Mapping[str, Any]) -> None:
         )
         raise ImproperlyConfigured(msg)
 
-    _validate_volume_alert_thresholds(cfg["VOLUME_ALERT_THRESHOLDS"])
+    _validate_volume_alert_thresholds(cfg.get("VOLUME_ALERT_THRESHOLDS", {}))
 
     if cfg["BAD_TOKEN_IP_THRESHOLD"] <= 0:
         msg = (

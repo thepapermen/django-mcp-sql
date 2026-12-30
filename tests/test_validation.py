@@ -216,7 +216,15 @@ class TestTopLevelInvariants:
         with pytest.raises(ImproperlyConfigured, match="must not exceed HARD_LIMIT"):
             validate_mcp_sql_settings(cfg)
 
-    def test_unknown_volume_decision_rejected(self):
+    @pytest.mark.parametrize("value", [{}, {"rows": {}}, {"bytes": {3600: 1}}])
+    def test_volume_measures_are_optional(self, value):
+        cfg = copy.deepcopy(VALID)
+        cfg["VOLUME_ALERT_THRESHOLDS"] = value
+        validate_mcp_sql_settings(cfg)
+        del cfg["VOLUME_ALERT_THRESHOLDS"]
+        validate_mcp_sql_settings(cfg)
+
+    def test_unknown_volume_measure_rejected(self):
         cfg = copy.deepcopy(VALID)
         cfg["VOLUME_ALERT_THRESHOLDS"]["bogus"] = {3600: 50}
         with pytest.raises(ImproperlyConfigured, match="must be one of"):

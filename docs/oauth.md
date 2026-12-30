@@ -739,8 +739,11 @@ minted (see [Revoking access](#revoking-access)).
 
 ### "I got a query-volume tripwire Sentry alert"
 
-The volume tripwire fires when a user crosses an hourly/daily allowed- or
-rejected-query threshold (`MCP_SQL["VOLUME_ALERT_THRESHOLDS"]`). It is an
+The volume tripwire fires when a user crosses an hourly/daily threshold
+(`MCP_SQL["VOLUME_ALERT_THRESHOLDS"]`). `measure=` in the message says of what:
+`allowed` or `rejected` queries, or returned `rows` or `bytes`. Many bytes with few
+rows means aggregates such as `string_agg`, or failed queries whose error text
+quotes data: read the queries. It is an
 ALERT only — the query was not blocked. Open the [usage summary](#auditing-usage)
 to see the user's recent volume, then either revoke their tokens if the
 activity looks abusive, or raise the threshold if it is legitimate heavy use
@@ -758,7 +761,10 @@ admin browsers (filter by decision / tool / reason, `date_hierarchy` on
 
 For ad-hoc work, all `/mcp/sql/` activity attributes to a `MCPQueryLog` row
 with `user`, `tool`, `token_id`, `client_ip`, `decision`,
-`rejection_reason`, `duration_ms`, `row_count`, and `truncated`.
+`rejection_reason`, `duration_ms`, `row_count`, `result_bytes`, and `truncated`.
+`row_count` and `result_bytes` are what the agent got, after all limits. For a
+query that ran and failed, `result_bytes` is the size of the error text and
+`row_count` is empty.
 
 Per-user audit (paste into Django shell):
 
@@ -776,6 +782,7 @@ for log in qs:
         log.rejection_reason or "ok",
         log.duration_ms,
         log.row_count,
+        log.result_bytes,
         repr(log.raw_sql[:80]),
     )
 ```
@@ -784,13 +791,13 @@ Per-day volume:
 
 ```python
 from datetime import date
-from django.db.models import Count
+from django.db.models import Count, Sum
 from mcp_sql.models import MCPQueryLog
 (
     MCPQueryLog.objects
     .filter(started_at__date=date.today())
     .values("user__email")
-    .annotate(n=Count("id"))
+    .annotate(n=Count("id"), rows=Sum("row_count"), bytes=Sum("result_bytes"))
     .order_by("-n")
 )
 ```

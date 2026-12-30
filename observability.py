@@ -1,96 +1,100 @@
-"""Per-user MCP query-volume tripwires.
+"""Per-user volume alerts: how many queries, and how much data they returned.
 
-Synchronous, in-request fixed-window counters (Django cache / Redis) that
-emit exactly one `logger.error` per (user, decision, window) when a per-window
-threshold is crossed. `logger.error` is the Sentry-event channel — the
-consuming project's logging integration turns it into an event; this package
-never imports `sentry_sdk` (extractability). One alert per window crossing,
-not per request, is the aggregate-alert shape.
+Synchronous, in-request fixed-window counters (Django cache) that emit exactly
+one `logger.error` per (user, measure, window) when a threshold is crossed.
+`logger.error` is the Sentry-event channel — the consuming project's logging
+integration turns it into an event; this package never imports `sentry_sdk`
+(extractability). One alert per window crossing, not per request.
 
-This is an ALERT, not a block: `record_query_volume` never refuses a query.
-It mirrors `throttle`'s fixed-window primitive (`cache.add` SETNX seed +
-`cache.incr` + a one-shot message at the threshold-crossing transition), but
-keys per (user, decision) for volume observability rather than per-IP for
-silent blocking.
+The measures: `allowed` and `rejected` queries, and the `rows` and `bytes` that
+`run_query` returned, as in `MCPQueryLog.row_count` / `result_bytes`. Bytes is the
+one that aggregates cannot dodge: `string_agg` puts thousands of records in a row.
 
-Thresholds come from `MCP_SQL["VOLUME_ALERT_THRESHOLDS"]`, a
-`{decision: {window_seconds: threshold}}` map (read via `mcp_sql_config()`,
-the typed view of the raw `settings.MCP_SQL`, like the executor reads
-`LIMITS` — it is a required key, not one of the accessor's defaulted keys).
-`record_query_volume` is called
-from `executor._audit_safely` after each `MCPQueryLog` row is written, so
-every audited query — `run_query` plus the metadata tools, allowed and
-rejected alike — counts toward its decision's windows. (The rare
-executor-misconfig row counts as a `rejected` query too, consistent with
-counting every rejected row; it is independently escalated via its own
-`logger.error`, so the extra increment is accepted noise, not a second
-signal.) The alert names the user — pk plus `get_username()` (the email for
-an email-keyed user model) —
-so a responder can act without a DB lookup; this is appropriate because
-MCP access is granted only by explicit group / permission assignment (an
-operator-curated cohort, not self-service sign-up). It never includes the
-SQL text.
+This is an ALERT, not a block: `record_query_volume` never refuses a query. It is
+on by default; thresholds come from `conf.volume_alert_thresholds`.
+
+`executor._audit_safely` calls it for every query, also when the audit row could not
+be written — the agent gets the data anyway. The metadata tools count as `allowed`.
+(An executor-misconfig counts as `rejected` too; it is independently escalated via
+its own `logger.error`, so the extra increment is accepted noise.)
+
+The counters need a shared cache with an atomic `incr`: Redis or Memcached. LocMem
+counts per process, and the database and file caches do not keep the window.
+
+The alert names the user — pk plus `get_username()` (the email for an email-keyed
+user model) — so a responder can act without a DB lookup; this is appropriate
+because MCP access is granted only by explicit group / permission assignment (an
+operator-curated cohort, not self-service sign-up). It never includes the SQL text.
 """
 
 import logging
 
 from django.core.cache import cache
-from mcp_sql.conf import mcp_sql_config
+from mcp_sql.conf import volume_alert_thresholds
 
 logger = logging.getLogger(__name__)
 
 
-def _volume_key(decision: str, window: int, user_id: object) -> str:
-    return f"mcp_sql:vol:{decision}:{window}:{user_id}"
+def _volume_key(measure: str, window: int, user_id: object) -> str:
+    return f"mcp_sql:vol:{measure}:{window}:{user_id}"
+
+
+def _add(key: str, amount: int, window: int) -> int:
+    """Add to the counter, which starts its window if it is new; the new total."""
+    try:
+        cache.add(key, 0, timeout=window)
+        return cache.incr(key, amount)
+    except ValueError:  # the window ended between the two calls
+        cache.add(key, 0, timeout=window)
+        return cache.incr(key, amount)
 
 
 # `user_id` is `object`, not a concrete pk type, on purpose: a consumer's user
 # model may key on an int, a UUID, or anything else, and this only ever `str()`s
 # it into a cache key — every type supports that, so `object` is the honest type.
 def record_query_volume(
-    *, user_id: object, decision: str, user_label: str = ""
+    *,
+    user_id: object,
+    decision: str,
+    row_count: int | None = None,
+    result_bytes: int | None = None,
+    user_label: str = "",
 ) -> None:
-    """Count one audited query toward this user's per-window volume counters.
+    """Count one query, and the data it returned, toward this user's windows.
 
-    For each `{window_seconds: threshold}` configured for `decision`,
-    increment a fixed-window counter (anchored at the user's first query in
-    the window, like `throttle`) and emit one `logger.error` near the
-    threshold crossing — once per window, not on every later query. The
-    seed+incr is two cache round-trips, so a Redis blip or a TTL-expiry race
-    between them can drop a count or skip the exact-equality alert; that is
-    acceptable for an alert (it never blocks) and is the same tradeoff
-    `throttle` carries. Fail-open on cache trouble: observability must never
-    break a query, so a Redis blip logs a sub-Sentry WARNING and returns.
+    A window starts at the user's first query in it. One `logger.error` when a
+    counter reaches its threshold; an amount can jump over it, so the check is that
+    this query crossed it.
 
-    The counter keys on `user_id` (the stable pk); `user_label`
-    (`get_username()`) is carried only for the alert message so the Sentry
-    event names a person, not just a number.
+    Fail-open: on any cache error, one WARNING and the rest of this query goes
+    uncounted — each further call could wait for the same dead server. The clients
+    raise their own exception types, so the `except` is broad.
+
+    `user_label` (`get_username()`) is only for the message.
     """
-    windows = mcp_sql_config()["VOLUME_ALERT_THRESHOLDS"].get(decision)
-    if not windows:
-        return
-    for window, threshold in windows.items():
-        key = _volume_key(decision, window, user_id)
-        try:
-            cache.add(key, 0, timeout=window)
-            count = cache.incr(key)
-        except (ConnectionError, ValueError):
-            logger.warning(
-                "MCP volume counter increment failed (user=%s decision=%s window=%ds)",
-                user_id,
-                decision,
-                window,
-            )
-            continue
-        if count == threshold:
-            logger.error(
-                "MCP query-volume tripwire: user=%s (pk=%s) decision=%s reached "
-                "%d within a %ds window (threshold=%d) — alert only, the query "
-                "was not blocked.",
-                user_label or "?",
-                user_id,
-                decision,
-                count,
-                window,
-                threshold,
-            )
+    amounts = {decision: 1, "rows": row_count or 0, "bytes": result_bytes or 0}
+    thresholds = volume_alert_thresholds()
+    try:
+        for measure, amount in amounts.items():
+            if not amount:
+                continue
+            for window, threshold in thresholds[measure].items():
+                total = _add(_volume_key(measure, window, user_id), amount, window)
+                if total - amount < threshold <= total:
+                    logger.error(
+                        "MCP query-volume tripwire: user=%s (pk=%s) measure=%s "
+                        "reached %d within a %ds window (threshold=%d) — alert "
+                        "only, the query was not blocked.",
+                        user_label or "?",
+                        user_id,
+                        measure,
+                        total,
+                        window,
+                        threshold,
+                    )
+    except Exception as exc:  # noqa: BLE001 — any backend's error type
+        logger.warning(
+            "MCP volume counter failed (user=%s): %s; query not counted",
+            user_id,
+            type(exc).__name__,
+        )

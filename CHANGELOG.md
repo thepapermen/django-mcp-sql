@@ -7,7 +7,20 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 
 ## Unreleased
 
+### Added
+
+- **Alerts on returned data, on by default.** `VOLUME_ALERT_THRESHOLDS` has two more
+  measures per user, `"rows"` (500 an hour, 1,500 a day) and `"bytes"` (128 KiB an hour,
+  384 KiB a day). Alert only. If your users read long texts, or your `LIMITS` are higher
+  than those in the README, raise them, or a few normal queries will alert. Alerts need Redis or Memcached as the cache.
+
 ### Changed
+
+- `VOLUME_ALERT_THRESHOLDS` is optional, and **a measure that you leave out now has its
+  default instead of being off**; `{}` turns it off. The message says `measure=` where it
+  said `decision=`.
+- A query counts toward the alerts also when its audit row could not be written.
+- When the cache is down, a query logs one WARNING, not an ERROR with a traceback.
 
 - **The parser is now PostgreSQL's own grammar**, through `postgast` (which
   bundles libpg_query), instead of sqlglot. Queries run as written, inside

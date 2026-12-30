@@ -451,8 +451,8 @@ The package is operational end to end. The capabilities:
   re-validation, per-profile groups/permissions, the `mcp-sql` OAuth
   Application, MCP Streamable HTTP transport at `/mcp/sql/`, logout token
   revocation. Operational playbooks live in [`oauth.md`](oauth.md).
-- **Observability**: per-user query-volume tripwires (hourly + daily,
-  allowed + rejected) emitting one Sentry `ERROR` per window crossing; an
+- **Observability**: per-user volume tripwires (hourly + daily: allowed and
+  rejected queries, returned rows and bytes) emitting one Sentry `ERROR` per window crossing; an
   `ERROR` when a user is added to a profile group; tool-level audit
   attribution (`MCPQueryLog.tool`); read-only admin browsers for both audit
   tables + a per-user usage-summary view.

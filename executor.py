@@ -667,11 +667,9 @@ def _audit_safely(**fields: Unpack[AuditFields]) -> None:
             "MCP audit row write failed (reason=%s); response returned anyway",
             reason,
         )
-        return
-    # Single chokepoint for the per-user volume tripwire: every audited row
-    # — run_query and the metadata tools, allowed and rejected — flows
-    # through here, so counting on success keeps one counter per query. Only
-    # the id + decision cross into observability (no PII, no SQL). Broad
+    # Single chokepoint for the per-user volume tripwire: every query —
+    # run_query and the metadata tools, allowed and rejected — flows through
+    # here once. Counted even without its row: the agent gets the data. Broad
     # guard because the tripwire is non-critical: a bug in it must never turn
     # a query that already ran + audited into a 500.
     try:
@@ -679,6 +677,8 @@ def _audit_safely(**fields: Unpack[AuditFields]) -> None:
         observability.record_query_volume(
             user_id=user.pk,
             decision=fields["decision"],
+            row_count=fields.get("row_count"),
+            result_bytes=fields.get("result_bytes"),
             user_label=user.get_username(),
         )
     except Exception:

@@ -179,10 +179,6 @@ MCP_SQL = {
         "HARD_LIMIT": 100,
         "BYTES_LIMIT": 256 * 1024,
     },
-    "VOLUME_ALERT_THRESHOLDS": {
-        "allowed": {3600: 50, 86400: 150},
-        "rejected": {3600: 50, 86400: 150},
-    },
     "BAD_TOKEN_IP_THRESHOLD": 100,
     "BAD_TOKEN_IP_WINDOW_SECONDS": 21600,
     "RESOURCE_NAME": "MCP SQL Example",
