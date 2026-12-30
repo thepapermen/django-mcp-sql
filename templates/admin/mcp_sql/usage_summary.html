@@ -12,24 +12,38 @@
 {% endblock breadcrumbs %}
 {% block content %}
   <p>
-    Per-user MCP query and auth-rejection counts per rolling window. Use this
-    to tune <code>MCP_SQL["VOLUME_ALERT_THRESHOLDS"]</code>. The tripwire
-    alerts (it never blocks); these counts show who is approaching a threshold.
-    These are rolling wall-clock windows; the tripwire itself uses fixed
-    windows anchored at each user's first query, so the two can differ
-    slightly near a boundary.
+    Per user: queries, and the rows and bytes that <code>run_query</code> returned,
+    after all limits. One row can hold many aggregated records; bytes shows those.
+    Tool surfaces and metadata tools count as queries only.
   </p>
+  <p>
+    Use this to tune <code>MCP_SQL["VOLUME_ALERT_THRESHOLDS"]</code>. The alerts
+    never block, and their windows start at each user's first query, so their
+    counts can differ from the ones here.
+  </p>
+  <form method="get">
+    <label for="month">Period:</label>
+    <select name="month" id="month">
+      <option value="">Last 1h / 24h / 7d</option>
+      {% for option in months %}
+        <option value="{{ option }}" {% if option == month %}selected{% endif %}>{{ option }}</option>
+      {% endfor %}
+    </select>
+    <input type="submit" value="Show" />
+  </form>
   <table id="result_list">
     <thead>
       <tr>
         <th rowspan="2">User</th>
-        {% for label in window_labels %}<th colspan="3">{{ label }}</th>{% endfor %}
+        {% for label in period_labels %}<th colspan="5">{{ label }}</th>{% endfor %}
       </tr>
       <tr>
-        {% for label in window_labels %}
+        {% for label in period_labels %}
           <th>allowed</th>
           <th>rejected</th>
           <th>auth-rej</th>
+          <th>rows</th>
+          <th>bytes</th>
         {% endfor %}
       </tr>
     </thead>
@@ -41,13 +55,22 @@
             <td>{{ cell.allowed }}</td>
             <td>{{ cell.rejected }}</td>
             <td>{{ cell.auth }}</td>
+            <td>{{ cell.rows|floatformat:"0g" }}</td>
+            <td>{{ cell.bytes|filesizeformat }}</td>
           {% endfor %}
         </tr>
       {% empty %}
         <tr>
-          <td colspan="{{ col_count }}">No MCP activity in any window.</td>
+          <td colspan="{{ col_count }}">No MCP activity in this period.</td>
         </tr>
       {% endfor %}
     </tbody>
   </table>
+  <p>
+    <strong>How much is that?</strong> 1 MB is about 20,000 short rows (a few
+    numbers, a code and a date), or 8,000 people with name, e-mail, phone and
+    address, or 500 pages of text. 1 KB is about 20 such rows, 8 people or half a
+    page. One byte is about one character; in alphabets such as Greek or Cyrillic
+    a letter takes two, so halve the text.
+  </p>
 {% endblock content %}

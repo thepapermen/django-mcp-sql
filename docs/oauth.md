@@ -752,10 +752,12 @@ activity looks abusive, or raise the threshold if it is legitimate heavy use
 ## Auditing usage
 
 The fastest read is the **admin usage summary** at *MCP query logs → Usage
-summary* (`/admin/mcp_sql/mcpquerylog/usage-summary/`): per-user allowed /
-rejected query counts and auth-rejection counts per rolling window
-(1h / 24h / 7d) — the instrument for tuning
-`MCP_SQL["VOLUME_ALERT_THRESHOLDS"]`. Both audit tables also have read-only
+summary* (`/admin/mcp_sql/mcpquerylog/usage-summary/`): per user, allowed and
+rejected queries, returned rows and bytes, and auth rejections over the last
+1h / 24h / 7d — the instrument for tuning
+`MCP_SQL["VOLUME_ALERT_THRESHOLDS"]`. The list above the table shows a calendar month
+instead, in the project's `TIME_ZONE`; for one older than 12 months, put it in the
+address: `?month=2025-03`. Both audit tables also have read-only
 admin browsers (filter by decision / tool / reason, `date_hierarchy` on
 `started_at`).
 

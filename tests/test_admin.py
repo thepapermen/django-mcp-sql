@@ -1,5 +1,6 @@
 """Tests for the read-only mcp_sql audit admins + the usage-summary view."""
 
+from datetime import datetime
 from datetime import timedelta
 from http import HTTPStatus
 
@@ -10,6 +11,7 @@ from django.urls import reverse
 from django.utils import timezone
 from mcp_sql.admin import MCPAuthRejectionLogAdmin
 from mcp_sql.admin import MCPQueryLogAdmin
+from mcp_sql.admin import _last_months
 from mcp_sql.models import MCPAuthRejectionLog
 from mcp_sql.models import MCPQueryLog
 from mcp_sql.schemas import AuthRejectionReason
@@ -62,21 +64,24 @@ class TestUsageSummaryView:
         user = UserFactory()
         now = timezone.now()
 
-        def _q(decision, when):
+        def _q(decision, when, **returned):
             MCPQueryLog.objects.create(
                 user=user,
                 decision=decision,
                 raw_sql="SELECT 1",
                 started_at=when,
+                **returned,
             )
 
         # within 1h: 3 allowed + 2 rejected
-        for _ in range(3):
-            _q(MCPQueryLog.DECISION_ALLOWED, now)
+        _q(MCPQueryLog.DECISION_ALLOWED, now, row_count=1200, result_bytes=3000)
+        _q(MCPQueryLog.DECISION_ALLOWED, now, result_bytes=72)  # it failed
+        _q(MCPQueryLog.DECISION_ALLOWED, now)  # a metadata tool
         for _ in range(2):
             _q(MCPQueryLog.DECISION_REJECTED, now)
         # 2h ago: in 24h + 7d but NOT 1h
-        _q(MCPQueryLog.DECISION_ALLOWED, now - timedelta(hours=2))
+        two_hours_ago = now - timedelta(hours=2)
+        _q(MCPQueryLog.DECISION_ALLOWED, two_hours_ago, row_count=5, result_bytes=50)
         # 8 days ago: outside every window
         _q(MCPQueryLog.DECISION_ALLOWED, now - timedelta(days=8))
         # one auth-rejection now (counts in every window)
@@ -90,9 +95,78 @@ class TestUsageSummaryView:
         rows = resp.context["rows"]
         row = next(r for r in rows if r["label"] == user.get_username())
         # cells aligned to (1h, 24h, 7d); the 8-day row is excluded everywhere.
-        assert row["cells"][0] == {"allowed": 3, "rejected": 2, "auth": 1}
-        assert row["cells"][1] == {"allowed": 4, "rejected": 2, "auth": 1}
-        assert row["cells"][2] == {"allowed": 4, "rejected": 2, "auth": 1}
+        hour = {"allowed": 3, "rejected": 2, "auth": 1, "rows": 1200, "bytes": 3072}
+        longer = {**hour, "allowed": 4, "rows": 1205, "bytes": 3122}
+        assert row["cells"] == [hour, longer, longer]
+        assert "3.0\xa0KB" in resp.content.decode()
+
+    def _month(self, client, month):
+        resp = client.get(self._url(), {"month": month})
+        assert resp.status_code == HTTPStatus.OK
+        return resp
+
+    @pytest.mark.parametrize("use_tz", [True, False])
+    def test_month_has_its_boundaries_in_local_time(
+        self, admin_client, mcp_mfa_on, settings, use_tz
+    ):
+        settings.USE_TZ = use_tz
+        settings.TIME_ZONE = "Europe/Berlin"
+        user = UserFactory()
+
+        def _at(*args):
+            when = datetime(*args)  # noqa: DTZ001
+            return timezone.make_aware(when) if use_tz else when
+
+        for when, rows in (
+            (_at(2025, 11, 30, 23, 59, 59), 1),
+            (_at(2025, 12, 1), 10),
+            (_at(2025, 12, 31, 23, 59, 59), 100),
+            (_at(2026, 1, 1), 1000),
+        ):
+            MCPQueryLog.objects.create(
+                user=user,
+                decision=MCPQueryLog.DECISION_ALLOWED,
+                raw_sql="SELECT 1",
+                started_at=when,
+                row_count=rows,
+            )
+        resp = self._month(admin_client, "2025-12")
+        assert resp.context["period_labels"] == ["2025-12"]
+        (row,) = resp.context["rows"]
+        assert [cell["rows"] for cell in row["cells"]] == [110]
+
+    def test_selected_month_stays_selected(self, admin_client, mcp_mfa_on):
+        html = " ".join(self._month(admin_client, "1999-05").content.decode().split())
+        assert '<option value="1999-05" selected>1999-05</option>' in html
+
+    @pytest.mark.parametrize(
+        "month",
+        [
+            "",
+            "x",
+            "2026-13",
+            "2026-1",
+            "0000-01",
+            "9999-12",
+            "2026-12\n",
+            "\uff12026-12",
+        ],
+    )
+    def test_anything_else_is_the_usual_page(self, admin_client, mcp_mfa_on, month):
+        resp = self._month(admin_client, month)
+        assert resp.context["period_labels"] == ["1h", "24h", "7d"]
+
+    @pytest.mark.parametrize("month", ["0001-01", "9999-11"])
+    def test_extreme_month_is_empty(self, admin_client, mcp_mfa_on, month):
+        assert self._month(admin_client, month).context["rows"] == []
+
+    def test_offers_the_last_12_months(self):
+        months = _last_months(timezone.make_aware(datetime(2026, 2, 28)))  # noqa: DTZ001
+        assert (len(months), months[:3], months[-1]) == (
+            12,
+            ["2026-02", "2026-01", "2025-12"],
+            "2025-03",
+        )
 
     def test_changelist_links_to_summary(self, admin_client, mcp_mfa_on):
         resp = admin_client.get(reverse("admin:mcp_sql_mcpquerylog_changelist"))

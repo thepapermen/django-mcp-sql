@@ -13,6 +13,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   measures per user, `"rows"` (500 an hour, 1,500 a day) and `"bytes"` (128 KiB an hour,
   384 KiB a day). Alert only. If your users read long texts, or your `LIMITS` are higher
   than those in the README, raise them, or a few normal queries will alert. Alerts need Redis or Memcached as the cache.
+- The admin usage summary shows returned rows and bytes per user, and can show a
+  calendar month. Queries that failed before this release have no byte count.
 
 ### Changed
 

@@ -135,8 +135,8 @@ rows and returned bytes per hour and day (one `ERROR` per threshold of
 `VOLUME_ALERT_THRESHOLDS` crossed; alerts, never blocks; needs Redis or
 Memcached as the cache), an `ERROR` when a user is added to the MCP permission group,
 and read-only Django admin browsers for both audit tables plus a per-user
-usage-summary view (allowed / rejected / auth-rejection counts per rolling
-window). The package emits `logger.error` only — wire a Sentry
+usage-summary view (queries, returned rows and bytes, auth rejections; for the
+last 1h / 24h / 7d or a calendar month). The package emits `logger.error` only — wire a Sentry
 `LoggingIntegration(event_level=logging.ERROR)` to receive these as events;
 the package itself never imports `sentry_sdk`.
 

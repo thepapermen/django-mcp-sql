@@ -22,14 +22,17 @@ in `docs/oauth.md` and use the Django shell.
 
 This module also registers READ-ONLY admins for the two audit tables
 (`MCPQueryLog`, `MCPAuthRejectionLog`) plus a per-user usage-summary view
-(allowed/rejected query counts + auth-rejection counts per rolling window) —
+(queries, returned rows and bytes, auth-rejections; last 1h/24h/7d or a month) —
 the instrument for tuning `MCP_SQL["VOLUME_ALERT_THRESHOLDS"]`.
 """
 
 import contextlib
+import re
+from datetime import datetime
 from datetime import timedelta
 from typing import Any
 
+from django.conf import settings
 from django.contrib import admin
 
 # `NotRegistered` lives in `admin.sites` across all supported Django lines
@@ -40,6 +43,7 @@ from django.contrib.admin.sites import NotRegistered  # type: ignore[attr-define
 from django.contrib.auth import get_user_model
 from django.core.exceptions import PermissionDenied
 from django.db.models import Count
+from django.db.models import Sum
 from django.template.response import TemplateResponse
 from django.urls import path
 from django.utils import timezone
@@ -163,6 +167,17 @@ class MCPQueryLogAdmin(_ReadOnlyModelAdmin):
         # log see the per-user volume breakdown.
         if not self.has_view_permission(request):
             raise PermissionDenied
+        now = timezone.now()
+        months = _last_months(now)
+        if period := _month_period(request.GET.get("month", "")):
+            periods = [period]
+            if period[0] not in months:
+                months.append(period[0])
+        else:
+            periods = [
+                (label, now - timedelta(seconds=seconds), now)
+                for label, seconds in _USAGE_WINDOWS
+            ]
         return TemplateResponse(
             request,
             "admin/mcp_sql/usage_summary.html",
@@ -170,9 +185,11 @@ class MCPQueryLogAdmin(_ReadOnlyModelAdmin):
                 **self.admin_site.each_context(request),
                 "title": "MCP usage summary",
                 "opts": self.model._meta,
-                "window_labels": [label for label, _ in _USAGE_WINDOWS],
-                "col_count": len(_USAGE_WINDOWS) * 3 + 1,
-                "rows": _usage_rows(),
+                "months": months,
+                "month": period[0] if period else "",
+                "period_labels": [label for label, _start, _end in periods],
+                "col_count": len(periods) * 5 + 1,
+                "rows": _usage_rows(periods),
             },
         )
 
@@ -199,55 +216,81 @@ class MCPAuthRejectionLogAdmin(_ReadOnlyModelAdmin):
         return obj.user.get_username()
 
 
-def _usage_rows():
-    """Per-user counts of allowed/rejected queries + auth-rejections per window.
+def _month_period(month):
+    """`"2026-12"` as `(month, start, end)`, or None if it is not a month."""
+    if not re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", month):
+        return None
+    try:
+        start = datetime.strptime(month, "%Y-%m")  # noqa: DTZ007 — made aware below
+        end = (start + timedelta(days=31)).replace(day=1)
+    except (ValueError, OverflowError):  # the years 0000 and 9999
+        return None
+    if settings.USE_TZ:
+        start, end = timezone.make_aware(start), timezone.make_aware(end)
+    return month, start, end
 
-    Six grouped queries (3 windows x {query log, auth-rejection log}), each
-    backed by the models' `(decision|reason, started_at)` / `(user,
-    started_at)` indexes. Each row is pre-shaped into a `cells` list aligned
-    to `_USAGE_WINDOWS` because Django templates cannot index a dict by a
-    computed key. Row labels traverse the consumer user model's
-    `USERNAME_FIELD` so the summary stays model-agnostic (mirrors
-    `get_username()` without a per-row instance fetch).
+
+def _last_months(now):
+    """The last 12 months. Not those with data: that would scan the audit table."""
+    today = timezone.localtime(now) if settings.USE_TZ else now
+    latest = today.year * 12 + today.month - 1
+    return [f"{n // 12}-{n % 12 + 1:02}" for n in range(latest, latest - 12, -1)]
+
+
+def _usage_rows(periods):
+    """Per user and `(label, start, end)` period: queries, returned rows and bytes,
+    auth-rejections.
+
+    Two grouped queries per period. The one on the query log names both decisions
+    only so that the `(decision, started_at)` index applies: without it PostgreSQL
+    reads a whole index of the table, also for the last hour. Each row has a `cells`
+    list aligned to `periods` because Django templates cannot index a dict by a
+    computed key. Row labels traverse the consumer user model's `USERNAME_FIELD` so
+    the summary stays model-agnostic (mirrors `get_username()` without a per-row
+    instance fetch).
     """
-    now = timezone.now()
     table: dict[object, dict[str, Any]] = {}
 
-    def _row(user_id, user_label):
-        return table.setdefault(
-            user_id,
+    def _cell(r, period):
+        row = table.setdefault(
+            r["user_id"],
             {
-                "label": user_label,
-                "cells": {
-                    label: {"allowed": 0, "rejected": 0, "auth": 0}
-                    for label, _ in _USAGE_WINDOWS
-                },
+                "label": r[_USER_LOOKUP],
+                "cells": [
+                    {"allowed": 0, "rejected": 0, "auth": 0, "rows": 0, "bytes": 0}
+                    for _ in periods
+                ],
             },
         )
+        return row["cells"][period]
 
-    for label, seconds in _USAGE_WINDOWS:
-        since = now - timedelta(seconds=seconds)
+    for i, (_label, start, end) in enumerate(periods):
+        in_period = {"started_at__gte": start, "started_at__lt": end}
         for r in (
-            MCPQueryLog.objects.filter(started_at__gte=since)
+            MCPQueryLog.objects.filter(
+                decision__in=(
+                    MCPQueryLog.DECISION_ALLOWED,
+                    MCPQueryLog.DECISION_REJECTED,
+                ),
+                **in_period,
+            )
             .values("user_id", _USER_LOOKUP, "decision")
-            .annotate(n=Count("id"))
+            .annotate(
+                n=Count("id"),
+                rows=Sum("row_count", default=0),
+                bytes=Sum("result_bytes", default=0),
+            )
         ):
-            cell = _row(r["user_id"], r[_USER_LOOKUP])["cells"][label]
-            if r["decision"] in cell:  # "allowed" / "rejected"
-                cell[r["decision"]] += r["n"]
+            cell = _cell(r, i)
+            cell[r["decision"]] = r["n"]
+            cell["rows"] += r["rows"]
+            cell["bytes"] += r["bytes"]
         for r in (
-            MCPAuthRejectionLog.objects.filter(started_at__gte=since)
+            MCPAuthRejectionLog.objects.filter(**in_period)
             .values("user_id", _USER_LOOKUP)
             .annotate(n=Count("id"))
         ):
-            _row(r["user_id"], r[_USER_LOOKUP])["cells"][label]["auth"] += r["n"]
+            _cell(r, i)["auth"] = r["n"]
 
-    rows = [
-        {
-            "label": row["label"],
-            "cells": [row["cells"][label] for label, _ in _USAGE_WINDOWS],
-        }
-        for row in table.values()
-    ]
-    rows.sort(key=lambda r: r["label"] or "")  # label is nullable on exotic user models
-    return rows
+    # label is nullable on exotic user models
+    return sorted(table.values(), key=lambda row: row["label"] or "")
