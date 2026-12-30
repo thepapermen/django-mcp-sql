@@ -13,8 +13,11 @@
 {% block content %}
   <p>
     Per user: queries, and the rows and bytes that <code>run_query</code> returned,
-    after all limits. Metadata tools and tool surfaces show as queries only; the alerts
-    count tool surfaces apart, as tool calls.
+    after all limits. Metadata tools count as queries.
+    {% if has_tools %}
+      Tool calls are those on your tool surfaces, also refused ones; what they return is
+      not measured.
+    {% endif %}
   </p>
   {% for table in usage %}
     {% if forloop.last %}
@@ -32,13 +35,14 @@
       <thead>
         <tr>
           <th rowspan="2">User</th>
-          {% for label in table.labels %}<th colspan="5">{{ label }}</th>{% endfor %}
+          {% for label in table.labels %}<th colspan="{{ columns }}">{{ label }}</th>{% endfor %}
         </tr>
         <tr>
           {% for label in table.labels %}
             <th>allowed</th>
             <th>rejected</th>
             <th>auth-rej</th>
+            {% if has_tools %}<th>tool calls</th>{% endif %}
             <th>rows</th>
             <th>bytes</th>
           {% endfor %}
@@ -52,6 +56,7 @@
               <td>{{ cell.allowed }}</td>
               <td>{{ cell.rejected }}</td>
               <td>{{ cell.auth }}</td>
+              {% if has_tools %}<td>{{ cell.tools }}</td>{% endif %}
               <td>{{ cell.rows|floatformat:"0g" }}</td>
               <td>{{ cell.bytes|filesizeformat }}</td>
             {% endfor %}

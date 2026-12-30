@@ -19,6 +19,7 @@ from mcp_sql.conf import DEFAULTS
 from mcp_sql.models import MCPAuthRejectionLog
 from mcp_sql.models import MCPQueryLog
 from mcp_sql.schemas import AuthRejectionReason
+from mcp_sql.tests.conftest import SURFACE_NAME
 from mcp_sql.tests.factories import UserFactory
 
 
@@ -100,13 +101,44 @@ class TestUsageSummaryView:
         row = next(r for r in rows if r["label"] == user.get_username())
         # cells aligned to (1h, 24h, 7d); the 8-day row is excluded everywhere.
         hour = {"allowed": 3, "rejected": 2, "auth": 1, "rows": 1200, "bytes": 3072}
-        hour["row_bytes"] = 3000  # without the failed one
+        hour |= {"row_bytes": 3000, "tools": 0}  # without the failed one
         longer = {**hour, "allowed": 4, "rows": 1205, "bytes": 3122}
         longer["row_bytes"] = 3050
         assert row["cells"] == [hour, longer, longer]
         html = resp.content.decode()
         assert "<td>1,200</td>" in html
         assert "<td>3.0\xa0KB</td>" in html
+        assert "tool calls</th>" not in html  # no tool surfaces here
+        assert html.count('<th colspan="5">') == 4
+
+    def test_tool_calls_have_their_own_column(
+        self, admin_client, mcp_mfa_on, tool_surface
+    ):
+        user = UserFactory()
+        for profile, decision, times in (
+            ("default", MCPQueryLog.DECISION_ALLOWED, 1),
+            ("", MCPQueryLog.DECISION_ALLOWED, 1),  # from before profiles
+            ("default", MCPQueryLog.DECISION_REJECTED, 3),
+            (SURFACE_NAME, MCPQueryLog.DECISION_ALLOWED, 40),
+            (SURFACE_NAME, MCPQueryLog.DECISION_REJECTED, 7),  # over CALL_LIMIT
+        ):
+            for _ in range(times):
+                MCPQueryLog.objects.create(
+                    user=user,
+                    profile=profile,
+                    decision=decision,
+                    raw_sql="x",
+                    started_at=timezone.now(),
+                )
+        resp = admin_client.get(self._url())
+        for table in resp.context["usage"]:
+            (row,) = table["rows"]
+            for cell in row["cells"]:
+                assert (cell["allowed"], cell["rejected"], cell["tools"]) == (2, 3, 47)
+        html = resp.content.decode()
+        assert html.count("<th>tool calls</th>") == 4
+        assert html.count("<td>47</td>") == 4
+        assert html.count('<th colspan="6">') == 4
 
     def _month(self, client, month):
         resp = client.get(self._url(), {"month": month})

@@ -19,7 +19,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   `CALL_LIMIT` refused. Alert only; what a tool returns is not measured.
 - The admin usage summary shows returned rows and bytes per user, and has a
   second table for a calendar month. Below them: the alert limits, and how many rows or
-  pages of text they are. Queries that failed before this release have no byte count.
+  pages of text they are. With tool surfaces, their calls have a column of their own and
+  no longer count as allowed or rejected queries there. Queries that failed before this release have no byte count.
 
 ### Changed
 

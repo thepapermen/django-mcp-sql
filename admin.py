@@ -22,7 +22,8 @@ in `docs/oauth.md` and use the Django shell.
 
 This module also registers READ-ONLY admins for the two audit tables
 (`MCPQueryLog`, `MCPAuthRejectionLog`) plus a per-user usage-summary view
-(queries, returned rows and bytes, auth-rejections; last 1h/24h/7d and a month) —
+(queries, tool calls, returned rows and bytes, auth-rejections; last 1h/24h/7d
+and a month) —
 the instrument for tuning `MCP_SQL["VOLUME_ALERT_THRESHOLDS"]`.
 """
 
@@ -178,10 +179,13 @@ class MCPQueryLogAdmin(_ReadOnlyModelAdmin):
             (label, now - timedelta(seconds=seconds), now)
             for label, seconds in _USAGE_WINDOWS
         ]
+        # The column of tool calls, only where there can be any.
+        has_tools = bool(mcp_sql_settings.tool_surfaces())
+        columns = 6 if has_tools else 5
         usage = [
             {
                 "labels": [label for label, _start, _end in periods],
-                "col_count": len(periods) * 5 + 1,
+                "col_count": len(periods) * columns + 1,
                 "rows": _usage_rows(periods),
             }
             for periods in (recent, [month])
@@ -196,6 +200,8 @@ class MCPQueryLogAdmin(_ReadOnlyModelAdmin):
                 "months": months,
                 "month": month[0],
                 "usage": usage,
+                "has_tools": has_tools,
+                "columns": columns,
                 "alerts": _alerts(),
                 "sizes": _sizes([row["cells"][-1] for row in usage[0]["rows"]]),
             },
@@ -290,8 +296,12 @@ def _sizes(cells):
 
 
 def _usage_rows(periods):
-    """Per user and `(label, start, end)` period: queries, returned rows and bytes,
-    auth-rejections.
+    """Per user and `(label, start, end)` period: queries, tool calls, returned rows
+    and bytes, auth-rejections.
+
+    `tools` are the calls on the configured tool surfaces, as in the `tool_calls`
+    alert, and are not in `allowed` / `rejected`. Those of a surface that is no longer
+    in the settings show as queries.
 
     Two grouped queries per period. The one on the query log names both decisions
     only so that the `(decision, started_at)` index applies: without it PostgreSQL
@@ -302,18 +312,15 @@ def _usage_rows(periods):
     instance fetch).
     """
     table: dict[object, dict[str, Any]] = {}
+    columns = ("allowed", "rejected", "tools", "auth", "rows", "bytes", "row_bytes")
+    is_tool_call = Q(profile__in=list(mcp_sql_settings.tool_surfaces()))
 
     def _cell(r, period):
         row = table.setdefault(
             r["user_id"],
             {
                 "label": r[_USER_LOOKUP],
-                "cells": [
-                    dict.fromkeys(
-                        ("allowed", "rejected", "auth", "rows", "bytes", "row_bytes"), 0
-                    )
-                    for _ in periods
-                ],
+                "cells": [dict.fromkeys(columns, 0) for _ in periods],
             },
         )
         return row["cells"][period]
@@ -331,6 +338,7 @@ def _usage_rows(periods):
             .values("user_id", _USER_LOOKUP, "decision")
             .annotate(
                 n=Count("id"),
+                tools=Count("id", filter=is_tool_call),
                 rows=Sum("row_count", default=0),
                 bytes=Sum("result_bytes", default=0),
                 row_bytes=Sum(
@@ -339,7 +347,8 @@ def _usage_rows(periods):
             )
         ):
             cell = _cell(r, i)
-            cell[r["decision"]] = r["n"]
+            cell[r["decision"]] = r["n"] - r["tools"]
+            cell["tools"] += r["tools"]
             cell["rows"] += r["rows"]
             cell["bytes"] += r["bytes"]
             cell["row_bytes"] += r["row_bytes"]

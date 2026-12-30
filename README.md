@@ -131,14 +131,15 @@ applies. See
 [docs/architecture.md → Tool surfaces](docs/architecture.md#tool-surfaces).
 
 **Observability** — per-user volume alerts, on by default: queries, returned
-rows, returned bytes and tool-surface calls per hour and day (one `ERROR` per threshold of
-`VOLUME_ALERT_THRESHOLDS` crossed; alerts, never blocks; needs Redis or
-Memcached as the cache), an `ERROR` when a user is added to the MCP permission group,
-and read-only Django admin browsers for both audit tables plus a per-user
-usage-summary view (queries, returned rows and bytes, auth rejections; for the
-last 1h / 24h / 7d and for a calendar month). The package emits `logger.error` only — wire a Sentry
-`LoggingIntegration(event_level=logging.ERROR)` to receive these as events;
-the package itself never imports `sentry_sdk`.
+rows, returned bytes and tool-surface calls per hour and day (one `ERROR` per
+threshold of `VOLUME_ALERT_THRESHOLDS` crossed; alerts, never blocks; needs
+Redis or Memcached as the cache), an `ERROR` when a user is added to the MCP
+permission group, and read-only Django admin browsers for both audit tables
+plus a per-user usage-summary view (queries, tool calls, returned rows and
+bytes, auth rejections; for the last 1h / 24h / 7d and for a calendar month).
+The package emits `logger.error` only — wire a Sentry
+`LoggingIntegration(event_level=logging.ERROR)` to receive these as events; the
+package itself never imports `sentry_sdk`.
 
 When you get an alert, with the defaults:
 
