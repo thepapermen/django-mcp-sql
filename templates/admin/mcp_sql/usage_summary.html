@@ -13,7 +13,8 @@
 {% block content %}
   <p>
     Per user: queries, and the rows and bytes that <code>run_query</code> returned,
-    after all limits. Tool surfaces and metadata tools count as queries only.
+    after all limits. Metadata tools and tool surfaces show as queries only, and tool
+    surfaces do not count toward the alerts.
   </p>
   <form method="get">
     <label for="month">Period:</label>
@@ -97,8 +98,8 @@
       </tbody>
     </table>
     <p>
-      An alert never blocks anyone. A lot of data in few rows means long texts, or many
-      records packed into one row.
+      An alert never blocks anyone. A lot of data in few rows means long texts, many
+      records packed into one row, or failed queries whose error quotes data.
     </p>
   {% else %}
     <p>All alerts are off.</p>

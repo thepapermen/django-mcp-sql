@@ -142,8 +142,8 @@ _MCP_SQL_MODEL_REF_RE = re.compile(r"^[a-z][a-z0-9_]*\.[A-Z][A-Za-z0-9_]+$")
 # (`mcp_readonly_role`, ...) match.
 _PG_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
-# `decision` keys mirror `MCPQueryLog.DECISION_*`; hardcoded so this validator
-# stays model-free (it runs at `ready()` purely on the settings dict).
+# The first two mirror `MCPQueryLog.DECISION_*`; hardcoded so this validator stays
+# model-free (it runs at `ready()` purely on the settings dict).
 _VOLUME_MEASURES = frozenset({"allowed", "rejected", "rows", "bytes"})
 
 

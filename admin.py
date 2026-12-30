@@ -43,6 +43,7 @@ from django.contrib.admin.sites import NotRegistered  # type: ignore[attr-define
 from django.contrib.auth import get_user_model
 from django.core.exceptions import PermissionDenied
 from django.db.models import Count
+from django.db.models import Q
 from django.db.models import Sum
 from django.template.response import TemplateResponse
 from django.urls import path
@@ -263,14 +264,15 @@ def _sizes(cells):
     """What the bytes thresholds are in rows and pages, to two significant digits.
 
     `cells` are the users' totals of one period. Their average row is the best
-    comparison, because rows differ much between installs."""
+    comparison, because rows differ much between installs. Without the bytes of
+    failed queries, which have no rows."""
     returned = sum(cell["rows"] for cell in cells)
     if returned:
-        average = max(1, round(sum(cell["bytes"] for cell in cells) / returned))
-        row = f"Your average row ({average:,} bytes)"
+        average = max(1, round(sum(cell["row_bytes"] for cell in cells) / returned))
+        row = f"Your average row ({average} bytes)"
     else:
         average, row = 50, "Short rows: a few numbers, a code, a date"
-    amounts = sorted(volume_alert_thresholds()["bytes"].values()) or [1024 * 1024]
+    amounts = sorted({*volume_alert_thresholds()["bytes"].values()}) or [1024 * 1024]
     return {
         "amounts": amounts,
         "comparisons": [
@@ -304,7 +306,9 @@ def _usage_rows(periods):
             {
                 "label": r[_USER_LOOKUP],
                 "cells": [
-                    {"allowed": 0, "rejected": 0, "auth": 0, "rows": 0, "bytes": 0}
+                    dict.fromkeys(
+                        ("allowed", "rejected", "auth", "rows", "bytes", "row_bytes"), 0
+                    )
                     for _ in periods
                 ],
             },
@@ -326,12 +330,16 @@ def _usage_rows(periods):
                 n=Count("id"),
                 rows=Sum("row_count", default=0),
                 bytes=Sum("result_bytes", default=0),
+                row_bytes=Sum(
+                    "result_bytes", filter=Q(row_count__isnull=False), default=0
+                ),
             )
         ):
             cell = _cell(r, i)
             cell[r["decision"]] = r["n"]
             cell["rows"] += r["rows"]
             cell["bytes"] += r["bytes"]
+            cell["row_bytes"] += r["row_bytes"]
         for r in (
             MCPAuthRejectionLog.objects.filter(**in_period)
             .values("user_id", _USER_LOOKUP)

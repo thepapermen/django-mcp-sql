@@ -75,8 +75,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   value it cannot cast, so `string_agg(name, ',')::int` returned a whole column in the
   error text, past `HARD_LIMIT` and `BYTES_LIMIT`, and left a copy in the audit row. Only
   columns that the role may read. 0.2.0b1 and earlier are affected. PostgreSQL's error
-  texts are cut to 1 KiB now, in both places, and their size is in `result_bytes`. Old rows are not
-  changed; to look for such queries, in the Django shell:
+  texts are cut to 1 KiB now, in both places, and their size is in `result_bytes`. Old
+  rows are not changed; to look for such queries, in the Django shell:
 
   ```python
   from django.db.models import Count

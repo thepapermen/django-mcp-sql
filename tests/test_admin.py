@@ -99,7 +99,9 @@ class TestUsageSummaryView:
         row = next(r for r in rows if r["label"] == user.get_username())
         # cells aligned to (1h, 24h, 7d); the 8-day row is excluded everywhere.
         hour = {"allowed": 3, "rejected": 2, "auth": 1, "rows": 1200, "bytes": 3072}
+        hour["row_bytes"] = 3000  # without the failed one
         longer = {**hour, "allowed": 4, "rows": 1205, "bytes": 3122}
+        longer["row_bytes"] = 3050
         assert row["cells"] == [hour, longer, longer]
         html = resp.content.decode()
         assert "<td>1,200</td>" in html
@@ -188,7 +190,7 @@ class TestUsageSummaryView:
         self, admin_client, mcp_mfa_on, settings
     ):
         self._set_alerts(settings, {"allowed": {}, "bytes": {90: 2048}})
-        for rows, size in ((30, 600), (10, 1000), (None, None)):
+        for rows, size in ((30, 600), (10, 1000), (None, 900), (None, None)):
             MCPQueryLog.objects.create(
                 user=UserFactory(),
                 decision=MCPQueryLog.DECISION_ALLOWED,
@@ -228,15 +230,18 @@ class TestUsageSummaryView:
         html = admin_client.get(self._url()).content.decode().replace("\xa0", " ")
         page = [
             re.findall(r"<t[dh]>\s*(.*?)\s*</t[dh]>", row)
-            for row in re.findall(r"<tr>(.*?)</tr>", html, re.S)
+            for row in re.findall(
+                r"<tr>(.*?)</tr>", html[html.index("When you get an alert") :], re.S
+            )
         ]
         readme = (Path(__file__).parent.parent / "README.md").read_text()
         section = readme[readme.index("When you get an alert") :]
         tables = section[: section.index("These are estimates.")]
-        for line in re.findall(r"^\| (.*) \|$", tables, re.M):
-            cells = line.replace(" KB", ".0 KB").split(" | ")
-            cells = [{"1 hour": "1h", "24 hours": "24h"}.get(c, c) for c in cells]
-            assert cells in page
+        for theirs, ours in (("1 hour", "1h"), ("24 hours", "24h"), (" KB", ".0 KB")):
+            tables = tables.replace(theirs, ours)
+        assert page == [
+            line.split(" | ") for line in re.findall(r"^\| (.*) \|$", tables, re.M)
+        ]
 
     def test_changelist_links_to_summary(self, admin_client, mcp_mfa_on):
         resp = admin_client.get(reverse("admin:mcp_sql_mcpquerylog_changelist"))

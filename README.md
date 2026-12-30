@@ -149,8 +149,8 @@ When you get an alert, with the defaults:
 | Returned rows | 500 | 1,500 |
 | Returned data | 128 KB | 384 KB |
 
-An alert never blocks anyone. A lot of data in few rows means long texts, or many
-records packed into one row. To change a limit, set that measure in
+An alert never blocks anyone. A lot of data in few rows means long texts, many
+records packed into one row, or failed queries whose error quotes data. To change a limit, set that measure in
 `VOLUME_ALERT_THRESHOLDS`; `{}` as its value turns it off.
 
 How much data is that?
@@ -331,9 +331,9 @@ MCP_SQL = {
     "LIMITS": {"DEFAULT_LIMIT": 10, "HARD_LIMIT": 100, "BYTES_LIMIT": 256 * 1024},
     # Optional. Per-user volume alerts: {measure: {window_seconds: threshold}}.
     # These are the defaults, also for a measure you leave out. To turn one off, set
-    # it to {}: {"rows": {}}. Crossing one logs one ERROR; it never blocks. "allowed" / "rejected"
-    # count queries. One row can hold thousands of aggregated records: only
-    # "bytes" shows those.
+    # it to {}: {"rows": {}}. Crossing one logs one ERROR; it never blocks.
+    # "allowed" / "rejected" count queries. One row can hold thousands of aggregated
+    # records: only "bytes" shows those.
     "VOLUME_ALERT_THRESHOLDS": {
         "allowed": {3600: 50, 86400: 150},
         "rejected": {3600: 50, 86400: 150},
