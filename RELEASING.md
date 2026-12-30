@@ -52,6 +52,12 @@ cd "$DEST" && git init -b main
 - [ ] When leaving alpha/beta, update the `Development Status` classifier
       in `pyproject.toml`.
 
+The release workflow checks this before it builds
+(`.github/scripts/check-release.sh`). It refuses a tag that is not
+`v<__version__>` or is lightweight, a version without a dated heading, and
+entries left under `Unreleased`. On the TestPyPI dry run, changelog problems
+are only warnings.
+
 ### Build & verify (host-side)
 
 ```sh
@@ -91,7 +97,8 @@ git push origin v<version>
 ```
 
 A lightweight tag (`git tag v<version>`) has no message, so
-`--notes-from-tag` would fail — always use `git tag -a`. The Release is
+`--notes-from-tag` would fail — always use `git tag -a` (the workflow refuses
+a lightweight one before it publishes anything). The Release is
 created only after PyPI publish succeeds; to retry just the Release without
 re-publishing, run `gh release create v<version> --notes-from-tag --verify-tag dist/*`.
 

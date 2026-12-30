@@ -14,7 +14,7 @@ minimum_pre_commit_version: "3.2.0"
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: v5.0.0
+    rev: cef0300fd0fc4d2a87a85fa2093c6b283ea36f4b  # frozen: v5.0.0
     hooks:
       # These two ship `stages: [pre-commit, pre-push, manual]` upstream, which
       # overrides `default_stages`; pin them to commit-time so pre-push is mypy
@@ -33,7 +33,7 @@ repos:
       - id: detect-private-key
 
   - repo: https://github.com/adamchainz/django-upgrade
-    rev: '1.22.2'
+    rev: 56b7cbcb56cfef9694d5839bf8770dff99bf1403  # frozen: 1.22.2
     hooks:
       - id: django-upgrade
         # 4.2 — the package's minimum supported Django (NOT 5.0 as upstream):
@@ -41,14 +41,14 @@ repos:
         args: ['--target-version', '4.2']
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.11.0
+    rev: 99abe27a5a16f301d9e0a3828181399dfbf54ebd  # frozen: v0.11.0
     hooks:
       - id: ruff
         args: [--fix, --exit-non-zero-on-fix]
       - id: ruff-format
 
   - repo: https://github.com/Riverside-Healthcare/djLint
-    rev: v1.36.4
+    rev: 9112cb64851c95a7802358af285d21ad8b7f6437  # frozen: v1.36.4
     hooks:
       - id: djlint-reformat-django
       - id: djlint-django
