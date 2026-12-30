@@ -261,7 +261,7 @@ class TestUsageSummaryView:
             "measures": [
                 ("allowed", [None, None, None]),
                 ("rejected", [None, 50, 150]),
-                ("rows", [None, 500, 1_500]),
+                ("rows", [None, 2_000, 6_000]),
                 ("bytes", [2048, None, None]),
             ],
         }

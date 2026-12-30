@@ -10,11 +10,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 
 - **Alerts on returned data, on by default.** `VOLUME_ALERT_THRESHOLDS` has two more
-  measures per user, `"rows"` (500 an hour, 1,500 a day) and `"bytes"` (128 KiB an hour,
+  measures per user, `"rows"` (2,000 an hour, 6,000 a day) and `"bytes"` (128 KiB an hour,
   384 KiB a day). Alert only. If your users read long texts, or your `LIMITS` are higher
   than those in the README, raise them, or a few normal queries will alert. Alerts need
-  Redis or Memcached as the cache. 500 rows are 50 queries of 10 rows, but only five of
-  100 rows: if your users often ask for `LIMIT 100`, raise `"rows"`.
+  Redis or Memcached as the cache. 2,000 rows are 20 queries with `LIMIT 100`.
 - **An alert on tool-surface calls, on by default**: `"tool_calls"` in the same setting,
   100 an hour and 300 a day per user, over all surfaces. It also counts calls that
   `CALL_LIMIT` refused. Alert only; what a tool returns is not measured.

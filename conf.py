@@ -221,15 +221,15 @@ DEFAULTS: dict[str, Any] = {
     # Per-user volume alerts: `{measure: {window_seconds: threshold}}`, see
     # `observability`. A measure that a consumer leaves out keeps this default;
     # one set to `{}` is off. Read it through `volume_alert_thresholds()` only: the
-    # settings object does not merge the two. Rows: as many as the queries
-    # above return with the README's `DEFAULT_LIMIT` of 10. Bytes: over twice what
-    # so many rows of numbers, dates and short codes take (50 to 110 bytes each),
-    # so it fires on long texts and on aggregates, which put many records in a row.
+    # settings object does not merge the two. Rows: 20 queries an hour that return the
+    # README's `HARD_LIMIT` of 100. From 5,000 on, `allowed` would fire first.
+    # Bytes: about what so many short rows take (some 65 bytes each), so it fires
+    # first on long texts and on aggregates, which put many records in a row.
     # Tool calls: twice the queries, as agents often call a small tool once per item.
     "VOLUME_ALERT_THRESHOLDS": {
         "allowed": {3600: 50, 86400: 150},
         "rejected": {3600: 50, 86400: 150},
-        "rows": {3600: 500, 86400: 1_500},
+        "rows": {3600: 2_000, 86400: 6_000},
         "bytes": {3600: 128 * 1024, 86400: 384 * 1024},
         "tool_calls": {3600: 100, 86400: 300},
     },

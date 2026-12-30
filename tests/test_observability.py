@@ -218,7 +218,7 @@ class TestDefaults:
             **settings.MCP_SQL,
             "VOLUME_ALERT_THRESHOLDS": {"allowed": {3600: 1_000}, "bytes": {}},
         }
-        assert self._reached(caplog, row_count=1_000, result_bytes=10**9) == 1
+        assert self._reached(caplog, row_count=2_000, result_bytes=10**9) == 1
         assert "measure=rows" in caplog.text
 
 

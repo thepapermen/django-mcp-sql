@@ -147,7 +147,7 @@ When you get an alert, with the defaults:
 |---|---|---|
 | Allowed queries | 50 | 150 |
 | Rejected queries | 50 | 150 |
-| Returned rows | 500 | 1,500 |
+| Returned rows | 2,000 | 6,000 |
 | Returned data | 128 KB | 384 KB |
 | Tool calls | 100 | 300 |
 
@@ -341,7 +341,7 @@ MCP_SQL = {
     "VOLUME_ALERT_THRESHOLDS": {
         "allowed": {3600: 50, 86400: 150},
         "rejected": {3600: 50, 86400: 150},
-        "rows": {3600: 500, 86400: 1_500},
+        "rows": {3600: 2_000, 86400: 6_000},
         "bytes": {3600: 128 * 1024, 86400: 384 * 1024},
         "tool_calls": {3600: 100, 86400: 300},
     },
