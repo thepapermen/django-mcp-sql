@@ -28,6 +28,7 @@ from mcp_sql.grants import readable_columns
 from mcp_sql.grants import restricted_tables
 from mcp_sql.grants import tables_open_beyond
 from mcp_sql.models import MCPQueryLog
+from mcp_sql.models import storable_text
 from mcp_sql.parser import QueryRejectedError
 from mcp_sql.parser import extract_limit
 from mcp_sql.parser import parse_and_validate
@@ -62,7 +63,7 @@ class ExecutorMisconfiguredError(RuntimeError):
     'misconfigured'`, `error=<misconfig reason>`."""
 
 
-def run_query(  # noqa: PLR0911, PLR0913, PLR0915 — linear audited pipeline by design
+def run_query(  # noqa: C901, PLR0911, PLR0913, PLR0915 — linear audited pipeline by design
     *,
     user: "AbstractBaseUser",
     profile: Profile,
@@ -224,9 +225,25 @@ def run_query(  # noqa: PLR0911, PLR0913, PLR0915 — linear audited pipeline by
         ):
             enter_readonly_session(cur, role=profile.role, session_context=session_ctx)
             verify_column_rights(cur, profile)
+            _refuse_table_types(cur, parsed.unknown_types)
             cur.execute(wrapped_sql)
             raw_rows = cur.fetchall()
             columns = [c.name for c in cur.description] if cur.description else []
+        capped_rows, result_bytes, truncated_by_bytes = _cap_rows(
+            raw_rows[:effective_limit]
+        )
+    except QueryRejectedError as exc:
+        return _reject(
+            exc,
+            user=user,
+            profile=profile,
+            token_id=token_id,
+            raw_sql=raw_sql,
+            normalized_sql=parsed.normalized_sql,
+            started_at=started_at,
+            client_ip=client_ip,
+            client_redirect=client_redirect,
+        )
     except GrantsReconcileError as exc:
         return _refuse_misconfigured(
             user=user,
@@ -245,8 +262,11 @@ def run_query(  # noqa: PLR0911, PLR0913, PLR0915 — linear audited pipeline by
                 "limits declared for this server's tables."
             ),
         )
-    except DatabaseError as exc:
+    # Not only `DatabaseError`: the driver raises others for a value that Python
+    # cannot hold, such as a JSON number of 5,000 digits.
+    except Exception as exc:
         duration_ms = (perf_counter_ns() - t0) // 1_000_000
+        expected = isinstance(exc, DatabaseError)
         reason = _classify_db_error(exc)
         # The first line names what was denied: a table, or say a function.
         denied = str(exc).partition("\n")[0]
@@ -267,8 +287,11 @@ def run_query(  # noqa: PLR0911, PLR0913, PLR0915 — linear audited pipeline by
             duration_ms=duration_ms,
             client_ip=client_ip,
             client_redirect=client_redirect,
-            error=str(exc),
+            error=str(exc) if expected else f"Unexpected error: {exc!r}",
         )
+        if not expected:
+            logger.exception("MCP query failed while its result was read")
+            raise
         return QueryResult(
             rejection_reason=reason,
             hint=HINTS["column_rights" if column_denied else reason],
@@ -287,8 +310,6 @@ def run_query(  # noqa: PLR0911, PLR0913, PLR0915 — linear audited pipeline by
         bool(explicit_limits) and min_explicit_limit <= limits["HARD_LIMIT"]
     )
     truncated_by_count = (not user_constrained) and len(raw_rows) > effective_limit
-    kept_rows = raw_rows[:effective_limit]
-    capped_rows, result_bytes, truncated_by_bytes = _cap_rows(kept_rows)
     truncated = truncated_by_count or truncated_by_bytes
 
     _audit_safely(
@@ -409,6 +430,42 @@ def verify_column_rights(cur: "CursorWrapper", profile: Profile) -> None:
             "`mcp_sql_grants --apply`."
         )
         raise GrantsReconcileError(msg)
+
+
+def _refuse_table_types(cur: "CursorWrapper", types: list[str]) -> None:
+    """Refuse a table or view used as a type: `json_populate_record(NULL::t, '{}')`
+    lists the columns of any table, whatever the role may read.
+
+    Follows arrays and domains. A type that does not exist gets the same answer, so
+    that it does not tell which tables exist."""
+    if not types:
+        return
+    cur.execute(
+        """
+        WITH RECURSIVE used (name, id) AS (
+            SELECT name, pg_catalog.to_regtype(name)::oid
+            FROM pg_catalog.unnest(%s::text[]) AS name
+            UNION
+            SELECT used.name, inner_id
+            FROM used
+            JOIN pg_catalog.pg_type t ON t.oid = used.id
+            CROSS JOIN LATERAL (VALUES (t.typelem), (t.typbasetype)) AS v (inner_id)
+        )
+        SELECT used.name
+        FROM used
+        LEFT JOIN pg_catalog.pg_type t ON t.oid = used.id
+        LEFT JOIN pg_catalog.pg_class c ON c.oid = t.typrelid
+        WHERE used.id IS NULL OR c.relkind <> 'c'
+        LIMIT 1
+        """,
+        [types],
+    )
+    if row := cur.fetchone():
+        raise QueryRejectedError(
+            OutcomeReason.DISALLOWED_CONSTRUCT,
+            f"Type {row[0]} does not exist, or is a table or view: "
+            "those cannot be used as a type",
+        )
 
 
 def _refuse_misconfigured(  # noqa: PLR0913
@@ -543,8 +600,12 @@ def _audit_safely(**fields: Unpack[AuditFields]) -> None:
     No retry: a `default`-DB outage usually lasts longer than any
     reasonable retry budget. The Sentry signal is the actionable channel.
     """
+    storable = {
+        name: storable_text(value) if isinstance(value, str) else value
+        for name, value in fields.items()
+    }
     try:
-        MCPQueryLog.objects.create(**fields)
+        MCPQueryLog.objects.create(**storable)
     except DatabaseError:
         # Pull out the reason so the log message stays grep-friendly even
         # if the full payload is dropped by the structured logging layer.

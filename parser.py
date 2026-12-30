@@ -38,6 +38,31 @@ except (ImportError, AttributeError):
     _allow_deep_messages = None
 _DEEP_PARSE = threading.Lock()
 
+# These turn an internal number into the name of any table, column type, role, ...
+# Not `regconfig` and `regdictionary`: full-text search uses them.
+NAME_LOOKUP_TYPES: frozenset[str] = frozenset(
+    {
+        "aclitem",
+        "regclass",
+        "regcollation",
+        "regnamespace",
+        "regoper",
+        "regoperator",
+        "regproc",
+        "regprocedure",
+        "regrole",
+        "regtype",
+    }
+)
+# PostgreSQL's own types that are not a table's. Not all of them: the executor looks
+# up any other type in the catalog.
+PLAIN_TYPES: frozenset[str] = frozenset(
+    """bit bool box bpchar bytea char cidr circle date daterange float4 float8 inet
+    int2 int4 int4range int8 int8range interval json jsonb jsonpath line lseg macaddr
+    money name numeric numrange oid path point polygon regconfig regdictionary text
+    time timestamp timestamptz timetz tsquery tsrange tstzrange tsvector uuid varbit
+    varchar xml""".split()  # noqa: SIM905
+)
 DENIED_FUNCTIONS_EXACT: frozenset[str] = frozenset(
     {
         "copy",
@@ -85,6 +110,30 @@ DENIED_FUNCTIONS_EXACT: frozenset[str] = frozenset(
         "nextval",
         "setval",
         "currval",
+        # Names and comments of any table, column, type or role.
+        "acldefault",
+        "col_description",
+        "format_type",
+        "getpgusername",
+        "makeaclitem",
+        "obj_description",
+        "oidvectortypes",
+        "shobj_description",
+        # `regclass(x)` is a cast; `regclassin(x)` and `regclassout(x)` do the same.
+        *(t + end for t in NAME_LOOKUP_TYPES for end in ("", "in", "out", "send")),
+        # Take the number of any type.
+        "array_in",
+        "domain_in",
+        "enum_in",
+        "multirange_in",
+        "range_in",
+        "record_in",
+        # Name any table in their error message.
+        "brin_desummarize_range",
+        "brin_summarize_new_values",
+        "brin_summarize_range",
+        "gin_clean_pending_list",
+        "satisfies_hash_partition",
     }
 )
 DENIED_FUNCTIONS_PREFIX: tuple[str, ...] = (
@@ -93,6 +142,7 @@ DENIED_FUNCTIONS_PREFIX: tuple[str, ...] = (
     "pg_",
     "has_",
     "crosstab_",
+    "to_reg",
 )
 # tablefunc's `crosstab`, `crosstab2`, ... and an operator's own `crosstab<N>`.
 _CROSSTAB = re.compile(r"crosstab[0-9]*")
@@ -205,6 +255,8 @@ class ParsedQuery:
     # The statement as written, without its `;`.
     normalized_sql: str
     referenced_tables: set[str]
+    # Types that may be a table's, quoted: only the catalog can tell.
+    unknown_types: list[str]
 
 
 def parse_and_validate(
@@ -242,9 +294,11 @@ def parse_and_validate(
     referenced = _check_tables(walk, allowed_tables)
     calls = _calls_as_fields(walk)
     _check_functions(walk, calls)
+    unknown_types = _check_types(walk)
     if ban_select_star:
         _check_whole_rows(walk, calls)
-    return ParsedQuery(root, _statement_text(raw_sql, statements[0]), referenced)
+    text = _statement_text(raw_sql, statements[0])
+    return ParsedQuery(root, text, referenced, unknown_types)
 
 
 def render_checked(parsed: ParsedQuery, limit: int) -> str:
@@ -476,6 +530,25 @@ def _check_tables(walk: _Walk, allowed_tables: Collection[str]) -> set[str]:
             )
         referenced.add(db_table)
     return referenced
+
+
+def _check_types(walk: _Walk) -> list[str]:
+    unknown: dict[str, None] = {}  # an ordered set
+    for used in walk.of(pb.TypeName):
+        names = [name or "" for name in _names(used.names)]
+        plain = names[-1].removeprefix("_")  # `_text` is `text[]`
+        if plain in NAME_LOOKUP_TYPES:
+            _reject(
+                OutcomeReason.SYSTEM_SCHEMA,
+                f"Type '{names[-1]}' looks up names in the catalog: not allowed",
+            )
+        if plain not in PLAIN_TYPES or names[:-1] not in ([], ["pg_catalog"]):
+            unknown[".".join(map(_quoted, names))] = None
+    return list(unknown)
+
+
+def _quoted(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
 
 
 def _check_functions(walk: _Walk, calls: list[tuple[str, str]]) -> None:

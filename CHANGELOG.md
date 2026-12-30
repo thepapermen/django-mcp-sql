@@ -24,9 +24,18 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 - `FETCH FIRST n ROWS ONLY` is accepted, as another spelling of `LIMIT n`.
 - More than 255 operator characters in a row are refused, also in a comment or string,
   such as a long `-----` line: PostgreSQL's scanner needs minutes for a very long run.
+- **A table or view can no longer be used as a type**, not even an allowed one:
+  `NULL::t`, `json_populate_record(NULL::t, …)`. Enums, domains, composite types and
+  extension types still can. `regclass`, `regtype`, `regrole` and the like are refused
+  too, except `regconfig` and `regdictionary`. The reason is the first entry under
+  "Fixed".
 
 ### Fixed
 
+- **A query could list the names of every table, view, column, type and role in the
+  database**, with their comments, whatever the whitelist and the grants said. No rows
+  or values. 0.2.0b1 and earlier are affected. The types and functions that did it are
+  refused now; see "Names are protected too" in `docs/architecture.md`.
 - **With `standard_conforming_strings` off on the server, database or role, a
   crafted string literal ran as SQL past every parser check.** Each read
   transaction now sets it to `on`. It is PostgreSQL's default; only installs that
@@ -36,8 +45,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 - `(x).name` with a denied name stays refused, even for a real column: `x` may be a
   column with text chosen by the query, and the function would get it. Where `x` is
   a table or subquery, write `x.name`.
-- An unexpected error in the parser now leaves an audit row and an ERROR log entry
-  before it is raised.
+- An unexpected error in the parser, or in the driver while it reads the result, now
+  leaves an audit row and an ERROR log entry before it is raised.
+- A query containing NUL or a lone UTF-16 surrogate now leaves an audit row.
 
 ## 0.2.0b1 - 2026-12-29
 

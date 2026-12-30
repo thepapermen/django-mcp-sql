@@ -84,6 +84,7 @@ def test_corpus(run, section, sql):
         assert result.rejection_reason in (
             OutcomeReason.PARSE_ERROR,
             OutcomeReason.EXECUTION_ERROR,
+            OutcomeReason.DISALLOWED_CONSTRUCT,  # a type that does not exist
         )
         with pytest.raises(DatabaseError):
             _direct(sql)
