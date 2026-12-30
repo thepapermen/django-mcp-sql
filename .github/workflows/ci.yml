@@ -283,3 +283,18 @@ jobs:
           # Plain job output, no upload to the Security tab (that would need
           # `security-events: write`).
           advanced-security: false
+
+  # The one check to require on `main`: it passes only if every job above did.
+  # Add each new job to `needs`, or its failure will not block a merge.
+  ci-passed:
+    if: ${{ always() }}
+    needs: [test, test-legacy-drf, test-min-versions, coverage, typecheck, build, lint, zizmor]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Check that every job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
+          jq -e 'all(.[]; .result == "success")' <<<"$NEEDS" >/dev/null
