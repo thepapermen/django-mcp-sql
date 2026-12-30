@@ -503,7 +503,7 @@ make test-install       # ephemeral build + venv install + import & package-data
 
 All targets require `uv` on PATH (install once: `curl -LsSf https://astral.sh/uv/install.sh | sh`).
 Release/extraction mechanics live in `RELEASING.md`; contribution
-expectations in `CONTRIBUTING.md`.
+expectations in `CONTRIBUTING.md`. To report a vulnerability, see `SECURITY.md`.
 
 ## License
 

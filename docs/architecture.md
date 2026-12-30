@@ -333,10 +333,29 @@ Why postgast 0.5, and not:
   macOS ones import nothing for network, processes or opening files, and hold no
   function that the source does not explain. The Windows ones link only to
   `KERNEL32`; nothing more was checked there.
+- GuardDog 3.2.0 found no risks in any of the ten wheels. Its one low-level match in
+  them is `platform.system()`, which starts no process.
 
 The price: a fix in postgast reaches you only through a release of this package.
 Before raising the pin, repeat the audit: compare the wheel with the tag, the C source
-with pganalyze's, and rebuild the library.
+with pganalyze's, and rebuild the library. Then scan every wheel with
+[GuardDog](https://github.com/DataDog/guarddog), which looks for code typical of
+malware:
+
+```sh
+for wheel in ./postgast-*.whl; do
+    uvx --python /usr/bin/python3 guarddog pypi scan "$wheel" --output-format=json
+done
+```
+
+- Scan the downloaded files, as above. Given only a name, GuardDog picks one file of
+  the release and skips the rest.
+- `errors` must be empty. A scan that failed still says "No risks found" and exits
+  with 0; the JSON shows the error. (It failed that way with a Python installed by
+  uv, hence the system one.)
+- Read every match under `results`; the plain output leaves some out.
+- It reads the Python code, not what the compiled library does. It adds to the
+  steps above and replaces none of them.
 
 The pin does not cover everything. It names a version, not the files: for those,
 install from a lock file with hashes (`uv.lock`, or `pip install --require-hashes`).
