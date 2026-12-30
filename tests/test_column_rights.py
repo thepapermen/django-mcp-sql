@@ -751,9 +751,12 @@ class TestErrorTextHidesTheColumn:
             f'SELECT "Secret Valu" FROM {TABLE}',
             f"SELECT 1 AS v FROM {TABLE} a(w, l) CROSS JOIN {TABLE} b(x, y)"
             f" NATURAL JOIN {TABLE} c",
+            f"SELECT x.* FROM (SELECT * FROM {TABLE}) x"
+            " GROUP BY x.widget_ptr_id, x.label",
         ],
     )
-    def test_agent_does_not_see_it(self, sql):
+    def test_agent_does_not_see_it(self, settings, sql):
+        settings.MCP_SQL = {**settings.MCP_SQL, "BAN_SELECT_STAR": False}
         result = run_query(user=UserFactory(), profile=self.profile, raw_sql=sql)
 
         assert result.rejection_reason == OutcomeReason.EXECUTION_ERROR

@@ -2,9 +2,12 @@
 alone tell an agent what the database holds."""
 
 import json
+from unittest.mock import Mock
 
 import pytest
+from django.db import OperationalError
 from django.db import connection
+from mcp_sql import executor
 from mcp_sql.executor import run_query
 from mcp_sql.models import MCPQueryLog
 from mcp_sql.parser import NAME_LOOKUP_TYPES
@@ -39,6 +42,9 @@ def run(db, readonly_alias):
             CREATE TABLE app.point (zz_secret text);
             CREATE TABLE "a""b" (zz_secret text);
             CREATE FUNCTION to_region(text) RETURNS text LANGUAGE sql AS 'SELECT $1';
+            CREATE FUNCTION holder(text) RETURNS text LANGUAGE sql AS 'SELECT $1';
+            CREATE FUNCTION failing(int) RETURNS int LANGUAGE plpgsql
+                AS 'BEGIN RAISE ''no'' USING HINT = ''why''; END';
             CREATE FUNCTION _norm(text) RETURNS text LANGUAGE sql AS 'SELECT $1';
             """
         )
@@ -158,6 +164,7 @@ def test_a_table_and_no_type_get_the_same_answer(run):
         ("to_region('eu')", "eu"),
         ("_norm('x')", "x"),
         ("lower('X')", "x"),  # there is a table of that name
+        ("holder('x')", "x"),  # and a composite type
         ("(ROW('x')::\"One\")._norm", "x"),
         ("ts_lexize('english_stem'::regdictionary, 'cats')", "['cat']"),
     ],
@@ -214,3 +221,19 @@ def test_text_that_postgres_cannot_store_is_audited(run, sql, stored):
     assert result.rejection_reason == OutcomeReason.PARSE_ERROR
     log = MCPQueryLog.objects.get()
     assert (log.raw_sql, log.rejection_reason) == (stored, OutcomeReason.PARSE_ERROR)
+
+
+def test_error_comes_without_its_context(run):
+    result = run("SELECT failing(1) AS v")
+
+    assert result.error.splitlines() == ["no", "HINT:  why"]
+    assert "PL/pgSQL function" in MCPQueryLog.objects.get().error
+
+
+def test_failed_connection_does_not_tell_the_login(run, monkeypatch):
+    error = OperationalError('authentication failed for user "zz_login"')
+    monkeypatch.setattr(executor, "enter_readonly_session", Mock(side_effect=error))
+    result = run("SELECT 1 AS v")
+
+    assert result.error == "The database connection failed"
+    assert "zz_login" in MCPQueryLog.objects.get().error

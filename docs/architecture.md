@@ -255,18 +255,26 @@ PostgreSQL's reading of the query, not on another project's.
     So does a type that contains one: an array, domain, composite type or range.
 
   Only the catalog knows what a type is, so the executor asks it before the query
-  runs, in the same transaction. It also asks about each `f(x)` and `(x).f`: they are
-  casts if `f` is a type, and every table `t` has the array type `_t`. Other enums,
+  runs, in the same transaction. It also asks about each `f(x)` and `(x).f`: they can
+  be casts if `f` is a type, and every table `t` has the array type `_t`. So a
+  function or field of your own called `_t`, next to a table `t`, is refused: with
+  some arguments PostgreSQL takes it for the cast. Other enums,
   domains, composite types and extension types pass. In a cast, a type that does not
   exist gets the same answer as a table.
 
   Not covered: a right guess of a name can still be confirmed, for example by
-  `_t('{}')` or `f(1)` in a schema the role cannot use; the name of a text-search
-  configuration; functions of extensions, or your own, that look up names.
-- **PostgreSQL's error text can name a column** excluded with `fields` / `exclude`:
-  the hint for a misspelt one, and the common columns of a `NATURAL JOIN`. For a
-  profile with such rules, the agent gets both without the names. The audit row keeps
-  the full text.
+  `_t('{}')` or `f(1)` in a schema the role cannot use; the names of
+  text-search configurations and dictionaries, with their schema; the fields of a
+  composite type whose name is guessed; an allowed table with a `regclass` or similar
+  column, whose type a query can borrow; functions of extensions, or your own, that
+  look up names.
+- **PostgreSQL's error text can tell names too.** The agent gets it without its
+  `CONTEXT`, which shows the remote query of a foreign table, and a failed connection
+  without host and login. For a profile with `fields` / `exclude`, three errors come
+  without the names of columns: a misspelt column (only the hint is dropped), an
+  ambiguous one, and one missing from `GROUP BY`. The audit row keeps the full text.
+  Not covered: the type of an excluded column, as in `operator does not exist:
+  my_enum + integer`.
 - **An unqualified table counts as the one in `public`.** With a `db_table` in
   another schema (`analytics"."widget`), queries must name the schema. With tables
   found through a `search_path`, only the unqualified name is accepted. The gate does

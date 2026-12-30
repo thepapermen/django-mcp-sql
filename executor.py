@@ -14,6 +14,7 @@ from typing import TypedDict
 from typing import Unpack
 
 from django.db import DatabaseError
+from django.db import OperationalError
 from django.db import connections
 from django.db import transaction
 from django.utils import timezone
@@ -52,8 +53,12 @@ logger = logging.getLogger(__name__)
 
 PG_QUERY_CANCELED_SQLSTATE = "57014"
 PG_INSUFFICIENT_PRIVILEGE_SQLSTATE = "42501"
-PG_AMBIGUOUS_COLUMN_SQLSTATE = "42702"
 PG_UNDEFINED_COLUMN_SQLSTATE = "42703"
+# PostgreSQL names a column in these that may not be in the query.
+COLUMN_NAMING_ERRORS = {
+    "42702": "A column name is ambiguous: qualify it, or join with ON",
+    "42803": "A column must be in GROUP BY or in an aggregate function",
+}
 PER_CELL_BYTE_CAP = 4096
 TRUNCATION_MARK = "…[truncated]"
 
@@ -459,6 +464,11 @@ def _refuse_table_types(cur: "CursorWrapper", parsed: ParsedQuery) -> None:
                 AS u (schema, name, sure)
         ), used AS (
             SELECT name, id FROM named
+            -- A call is never a cast to a table or composite type itself: `count(x)`,
+            -- with a table `count`.
+            WHERE sure OR NOT EXISTS (
+                SELECT FROM pg_catalog.pg_type WHERE oid = id AND typrelid <> 0
+            )
             UNION
             SELECT used.name, inner_id
             FROM used
@@ -481,8 +491,7 @@ def _refuse_table_types(cur: "CursorWrapper", parsed: ParsedQuery) -> None:
         LEFT JOIN pg_catalog.pg_type t ON t.oid = used.id
         LEFT JOIN pg_catalog.pg_class c ON c.oid = t.typrelid
         WHERE (sure AND named.id IS NULL)
-        -- A call never casts to a table itself: `count(x)`, with a table `count`.
-        OR (c.relkind <> 'c' AND (sure OR used.id <> named.id))
+        OR c.relkind <> 'c'
         OR (t.typname = ANY(%s) AND t.typnamespace = 'pg_catalog'::regnamespace)
         LIMIT 1
         """,
@@ -681,15 +690,20 @@ def pgcode(exc: BaseException) -> str | None:
 
 
 def _agent_error(exc: BaseException, profile: Profile) -> str:
-    """The error as the agent gets it: without the columns excluded from a table, which
-    PostgreSQL suggests for a misspelt one and names in a `NATURAL JOIN`."""
+    """The error as the agent gets it, without names that the query did not have: the
+    login, a foreign table, a column excluded from a table. The audit row has all."""
+    code, diag = pgcode(exc), getattr(exc.__cause__, "diag", None)
+    if code is None and isinstance(exc, OperationalError):
+        return "The database connection failed"
     if profile.column_rules:
-        if pgcode(exc) == PG_AMBIGUOUS_COLUMN_SQLSTATE:
-            return "A column name is ambiguous: qualify it, or join with ON"
-        if pgcode(exc) == PG_UNDEFINED_COLUMN_SQLSTATE:
-            diag = getattr(exc.__cause__, "diag", None)
+        if code == PG_UNDEFINED_COLUMN_SQLSTATE:  # its hint suggests a column
             return getattr(diag, "message_primary", None) or "No such column"
-    return str(exc)
+        if code in COLUMN_NAMING_ERRORS:
+            return COLUMN_NAMING_ERRORS[code]
+    text = str(exc)
+    if context := getattr(diag, "context", None):  # always the last part
+        text = text.partition(context)[0].rpartition("\n")[0]
+    return text
 
 
 def _classify_db_error(exc: BaseException) -> OutcomeReason:

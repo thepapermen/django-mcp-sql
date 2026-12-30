@@ -251,7 +251,7 @@ class ParsedQuery:
     referenced_tables: set[str]
     # Only the catalog can tell which of these are a table's; see `executor`.
     types: list[TypeRef]
-    # `f(x)` and `(x).f` are casts if `f` is a type and no such function exists.
+    # `f(x)` and `(x).f` can be casts, if `f` is a type.
     maybe_types: list[TypeRef]
 
 
