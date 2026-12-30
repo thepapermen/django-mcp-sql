@@ -80,10 +80,12 @@ dependencies = [
     # which `validation._validate_token_storage` requires at boot, but still
     # stored its own client-registration access tokens in cleartext.
     "django-oauth-toolkit>=3.4.1,<4",
-    # The parser is the security boundary: 0.x, so capped at the minor. It bundles
-    # libpg_query, the C grammar of PostgreSQL 18; 18.1.0 (postgast 0.3) is the
-    # first that checks its own stack depth. Why this one: docs/architecture.md.
-    "postgast>=0.5,<0.6",
+    # Exact on purpose (supply chain): it runs native code in the server process and
+    # decides which SQL is allowed, and one person publishes it, without build
+    # attestations. With a range, a hijacked release would be installed unseen.
+    # Audit the next version before raising this: docs/architecture.md, "Why
+    # postgast is pinned to one version".
+    "postgast==0.5.0",
     # Reads postgast's tree. Older versions crash the process on a deep one when
     # the thread's stack is small, once their depth limit is lifted (parser.py).
     "protobuf>=7.34,<8",

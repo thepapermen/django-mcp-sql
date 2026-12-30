@@ -278,8 +278,38 @@ Why postgast 0.5, and not:
   cap), and is GPL-3.0-or-later. postgast is BSD-2-Clause.
 - **PostgreSQL itself** gives no parse tree to a client.
 
-The price: postgast is young (first release in February 2026) and has one
-maintainer, hence the cap at 0.5.x.
+### Why postgast is pinned to one version
+
+`postgast==0.5.0`, not a range, as a precaution against a supply-chain attack:
+
+- **What a bad release could do.** postgast loads a compiled library into the
+  server process. Malicious code there has everything the app has: its secrets and
+  its main database connection, not only the read-only one. It is also the part that
+  decides which SQL is allowed.
+- **Why it is a risk here.** postgast is young (first release in February 2026), one
+  person publishes it, and its files carry no build attestations, so nothing on PyPI
+  proves that they were built from the public source. With a range, a release from a
+  hijacked account would be installed at the next deploy, unseen.
+
+0.5.0 was audited in December 2026:
+
+- Its Python code is that of the tag `v0.5.0`, and uses no network, no other
+  processes and no environment variables.
+- Its C source is libpg_query 18.1.0 as pganalyze published it. Both x86_64 Linux
+  libraries, rebuilt from that source, came out byte for byte the same.
+- The arm Linux, macOS and Windows libraries were **not** rebuilt. The arm Linux and
+  macOS ones import nothing for network, processes or opening files, and hold no
+  function that the source does not explain. The Windows ones link only to
+  `KERNEL32`; nothing more was checked there.
+
+The price: a fix in postgast reaches you only through a release of this package.
+Before raising the pin, repeat the audit: compare the wheel with the tag, the C source
+with pganalyze's, and rebuild the library.
+
+The pin does not cover everything. It names a version, not the files: for those,
+install from a lock file with hashes (`uv.lock`, or `pip install --require-hashes`).
+`protobuf`, which also runs native code, keeps a range, because other packages need it
+too.
 
 ## Whitelist contract
 

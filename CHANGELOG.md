@@ -13,7 +13,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   bundles libpg_query), instead of sqlglot. Queries run as written, inside
   `SELECT * FROM (…) AS mcp_sql_query LIMIT n`, no longer rewritten: valid ones
   that sqlglot refused, broke or changed now work. The audit row's
-  `normalized_sql` is the query as written, without a final `;`. New requirement:
+  `normalized_sql` is the query as written, without a final `;`. New requirements:
+  `postgast==0.5.0`, one audited version as a supply-chain precaution, and
   `protobuf>=7.34,<8`; Google, gRPC and OpenTelemetry libraries pinned to releases of
   late 2025 may need an upgrade for it. See `docs/architecture.md` "The SQL parser"
   for the reasons and the limits.
