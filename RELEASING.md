@@ -52,6 +52,13 @@ cd "$DEST" && git init -b main
 - [ ] When leaving alpha/beta, update the `Development Status` classifier
       in `pyproject.toml`.
 
+The release workflow checks this before it builds
+(`.github/scripts/check-release.sh`). It refuses a tag that is not
+`v<__version__>` or is lightweight, a commit that is not on `main` or has no
+green `ci-passed` there, a version without a dated heading, and entries left
+under `Unreleased`. On a dry run from a branch, changelog problems are only
+warnings.
+
 ### Build & verify (host-side)
 
 ```sh
@@ -69,7 +76,7 @@ One-time setup (browser):
   `django-mcp-sql`, workflow `release.yml`, environment `pypi` /
   `testpypi` respectively.
 - On GitHub: *Settings → Environments* → create `pypi` and `testpypi`
-  (add a required-reviewer rule on `pypi` for a manual gate if desired).
+  (`pypi` has a required-reviewer rule: every upload needs an approval).
 
 Per release:
 
@@ -84,14 +91,17 @@ python -c "import mcp_sql; print(mcp_sql.__version__)"
 
 # 2. Real release — push an ANNOTATED tag. The tag message becomes the
 #    GitHub Release body (`--notes-from-tag`), so write the release notes
-#    there. The push triggers the `pypi` publish and, on success, the
-#    `github-release` job (alpha/beta/rc tags are flagged "Pre-release").
+#    there. Tag a commit of `main` once its CI is green. The push starts the
+#    release; the upload waits until a reviewer of the `pypi` environment
+#    approves it. On success, the `github-release` job runs (alpha/beta/rc
+#    tags are flagged "Pre-release").
 git tag -a v<version> -m "<release notes — becomes the GitHub Release body>"
 git push origin v<version>
 ```
 
 A lightweight tag (`git tag v<version>`) has no message, so
-`--notes-from-tag` would fail — always use `git tag -a`. The Release is
+`--notes-from-tag` would fail — always use `git tag -a` (the workflow refuses
+a lightweight one before it publishes anything). The Release is
 created only after PyPI publish succeeds; to retry just the Release without
 re-publishing, run `gh release create v<version> --notes-from-tag --verify-tag dist/*`.
 

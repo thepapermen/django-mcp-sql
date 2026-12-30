@@ -13,20 +13,36 @@ on:
     tags: ['v*']
   workflow_dispatch: {}
 
+# Each job asks for what it needs.
+permissions: {}
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: read # `ci-passed` on the tagged commit
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      # Before anything is built: a version on PyPI can never be replaced.
+      - name: Check the version, the changelog and the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/check-release.sh
+      # Whatever runs here can alter the files, and PyPI would still attest
+      # them. So: locked versions with hashes, and no isolated build
+      # environment, which would fetch the newest setuptools. `twine check`
+      # runs in the publish action, away from the build.
       - name: Build sdist + wheel
         run: |
-          pip install build twine
-          python -m build
-          twine check dist/*
-      - uses: actions/upload-artifact@v4
+          pip install --require-hashes -r .github/build-tools/requirements.txt
+          python -m build --no-isolation
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
           path: dist/
@@ -39,27 +55,28 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
           path: dist/
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           repository-url: https://test.pypi.org/legacy/
 
   pypi:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Only a pushed tag: a manual run can be started on a tag too.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
           path: dist/
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
 
   # Mirror each PyPI publish in the repo's "Releases" tab. Runs only after a
   # successful `pypi` upload, so a Release never points at a version that
@@ -68,17 +85,18 @@ jobs:
   # an auto-generated commit list; the built sdist + wheel are attached.
   github-release:
     needs: pypi
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           # Full fetch so the annotated tag object (its message) is present
           # for `--notes-from-tag`.
           fetch-depth: 0
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
           path: dist/

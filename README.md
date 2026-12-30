@@ -1,6 +1,7 @@
 # django-mcp-sql
 
 [![PyPI](https://img.shields.io/pypi/v/django-mcp-sql)](https://pypi.org/project/django-mcp-sql/)
+[![Downloads](https://img.shields.io/pypi/dm/django-mcp-sql)](https://pypi.org/project/django-mcp-sql/)
 [![CI](https://github.com/thepapermen/django-mcp-sql/actions/workflows/ci.yml/badge.svg)](https://github.com/thepapermen/django-mcp-sql/actions/workflows/ci.yml)
 [![codecov](https://codecov.io/gh/thepapermen/django-mcp-sql/branch/main/graph/badge.svg)](https://codecov.io/gh/thepapermen/django-mcp-sql)
 [![django packages](https://img.shields.io/badge/Django%20Packages-django--mcp--sql-8c3c26.svg)](https://djangopackages.org/packages/p/django-mcp-sql/)
@@ -9,6 +10,8 @@
 [![Development status](https://img.shields.io/pypi/status/django-mcp-sql)](https://pypi.org/project/django-mcp-sql/)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 [![Checked with mypy](https://www.mypy-lang.org/static/mypy_badge.svg)](https://mypy-lang.org/)
+[![zizmor](https://img.shields.io/badge/%F0%9F%8C%88-zizmor-white?labelColor=white)](https://zizmor.sh/)
+[![Dependabot](https://img.shields.io/badge/dependabot-enabled-025E8C?logo=dependabot)](https://github.com/thepapermen/django-mcp-sql/blob/main/.github/dependabot.yml)
 
 Let an LLM agent — like Claude Code — run **read-only** SQL against your
 PostgreSQL database over the
@@ -534,7 +537,7 @@ make test-install       # ephemeral build + venv install + import & package-data
 
 All targets require `uv` on PATH (install once: `curl -LsSf https://astral.sh/uv/install.sh | sh`).
 Release/extraction mechanics live in `RELEASING.md`; contribution
-expectations in `CONTRIBUTING.md`.
+expectations in `CONTRIBUTING.md`. To report a vulnerability, see `SECURITY.md`.
 
 ## License
 
