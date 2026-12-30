@@ -135,9 +135,17 @@ class TestUsageSummaryView:
             (row,) = table["rows"]
             for cell in row["cells"]:
                 assert (cell["allowed"], cell["rejected"], cell["tools"]) == (2, 3, 47)
+        assert resp.context["alerts"]["measures"][-1] == ("tool_calls", [100, 300])
         html = resp.content.decode()
-        assert html.count("<th>tool calls</th>") == 4
-        assert html.count("<td>47</td>") == 4
+        # Each value under its own header, and the month's table is the second one.
+        headers = ["allowed", "rejected", "auth-rej", "tool\xa0calls", "rows", "bytes"]
+        tables = html[html.index("run_query") : html.index("alert</h2>")]
+        cells = re.findall(r"<t[hd]>([^<]*)</t[hd]>", tables)
+        cells = [cell.replace(" ", "\xa0") for cell in cells]
+        values = ["2", "3", "0", "47", "0", "0\xa0bytes"]
+        label = user.get_username()
+        assert cells == [*headers * 3, label, *values * 3, *headers, label, *values]
+        assert html.index('colspan="6">7d') < html.index("One month</h2>")
         assert html.count('<th colspan="6">') == 4
 
     def _month(self, client, month):
@@ -227,16 +235,27 @@ class TestUsageSummaryView:
         self, admin_client, mcp_mfa_on, settings
     ):
         self._set_alerts(settings, {"allowed": {}, "bytes": {90: 2048}})
-        for rows, size in ((30, 600), (10, 1000), (None, 900), (None, None)):
+        now = timezone.now()
+        for when, rows, size in (
+            (now, 30, 600),
+            (now, 10, 1000),
+            (now, None, 900),
+            (now, None, None),
+            (
+                now.replace(year=2025, month=3, day=15),
+                1,
+                5000,
+            ),  # in the month
+        ):
             MCPQueryLog.objects.create(
                 user=UserFactory(),
                 decision=MCPQueryLog.DECISION_ALLOWED,
                 raw_sql="SELECT 1",
-                started_at=timezone.now(),
+                started_at=when,
                 row_count=rows,
                 result_bytes=size,
             )
-        resp = admin_client.get(self._url())
+        resp = self._month(admin_client, "2025-03")
         assert resp.context["alerts"] == {
             "windows": ["90s", "1h", "24h"],
             "measures": [
@@ -244,7 +263,6 @@ class TestUsageSummaryView:
                 ("rejected", [None, 50, 150]),
                 ("rows", [None, 500, 1_500]),
                 ("bytes", [2048, None, None]),
-                ("tool_calls", [None, 100, 300]),
             ],
         }
         assert resp.context["sizes"] == {
@@ -263,7 +281,9 @@ class TestUsageSummaryView:
         assert "All alerts are off." in resp.content.decode()
         assert resp.context["sizes"]["amounts"] == [1024 * 1024]
 
-    def test_readme_has_the_page_s_numbers(self, admin_client, mcp_mfa_on, settings):
+    def test_readme_has_the_page_s_numbers(
+        self, admin_client, mcp_mfa_on, settings, tool_surface
+    ):
         self._set_alerts(settings, {})
         html = admin_client.get(self._url()).content.decode().replace("\xa0", " ")
         page = [

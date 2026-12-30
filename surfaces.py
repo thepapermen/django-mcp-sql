@@ -296,9 +296,13 @@ def _record_call(
         )
         msg = f"{tool} was not run: the audit log is unavailable. Try again later."
         raise ToolError(msg) from None
-    observability.record_tool_call(
-        user_id=ctx.user.pk, user_label=ctx.user.get_username()
-    )
+    # Broad guard, as in `_audit_safely`: a bug here must not refuse a recorded call.
+    try:
+        observability.record_tool_call(
+            user_id=ctx.user.pk, user_label=ctx.user.get_username()
+        )
+    except Exception:
+        logger.exception("MCP volume tripwire failed; tool call unaffected")
     # The budget can only be spent when a CALL_LIMIT is set.
     return None if within_budget else ctx.surface.call_limit
 

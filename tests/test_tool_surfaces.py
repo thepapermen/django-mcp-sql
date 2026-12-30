@@ -1046,13 +1046,17 @@ def test_calls_have_their_own_volume_alert(
 
 
 @pytest.mark.django_db
-def test_a_cache_failure_does_not_stop_the_call(
-    tool_surface, surface_user, monkeypatch
+@pytest.mark.parametrize("broken", ["cache", "user"])
+def test_a_failing_counter_does_not_stop_the_call(
+    tool_surface, surface_user, monkeypatch, broken
 ):
     def boom(*args, **kwargs):
-        raise ConnectionError
+        raise RuntimeError
 
-    monkeypatch.setattr(cache, "add", boom)
+    if broken == "cache":
+        monkeypatch.setattr(cache, "add", boom)
+    else:
+        monkeypatch.setattr(surface_user, "get_username", boom)
     ctx = SurfaceContext(
         user=surface_user,
         surface=tool_surface,

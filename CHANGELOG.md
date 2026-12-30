@@ -30,7 +30,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   no alerts, set all five measures to `{}`. The message says `measure=` where it said
   `decision=`.
 - A query counts toward the alerts also when its audit row could not be written.
-- When the cache is down, a query logs one WARNING, not an ERROR with a traceback.
+- When the alert counters cannot reach the cache, a query logs one WARNING, not an
+  ERROR with a traceback.
 - **The parser is now PostgreSQL's own grammar**, through `postgast` (which
   bundles libpg_query), instead of sqlglot. Queries run as written, inside
   `SELECT * FROM (…) AS mcp_sql_query LIMIT n`, no longer rewritten: valid ones

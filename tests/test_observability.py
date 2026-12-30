@@ -245,6 +245,15 @@ class TestAuditSafelyFeedsTripwire:
         assert cache.get(f"mcp_sql:vol:rows:3600:{mcp_user.pk}") == 2
         assert cache.get(f"mcp_sql:vol:bytes:3600:{mcp_user.pk}") == 30
 
+    def test_a_metadata_tool_counts_as_a_query(self, mcp_user, settings):
+        from mcp_sql import executor
+        from mcp_sql.conf import mcp_sql_settings
+
+        _set_thresholds(settings, {"allowed": {3600: 100}})
+        profile = next(iter(mcp_sql_settings.profiles().values()))
+        executor.audit_tool_call(user=mcp_user, profile=profile, tool="list_tables")
+        assert cache.get(f"mcp_sql:vol:allowed:3600:{mcp_user.pk}") == 1
+
     def test_counts_without_the_audit_row(self, mcp_user, settings, monkeypatch):
         from django.db import DatabaseError
         from django.utils import timezone

@@ -202,7 +202,7 @@ class MCPQueryLogAdmin(_ReadOnlyModelAdmin):
                 "usage": usage,
                 "has_tools": has_tools,
                 "columns": columns,
-                "alerts": _alerts(),
+                "alerts": _alerts(has_tools=has_tools),
                 "sizes": _sizes([row["cells"][-1] for row in usage[0]["rows"]]),
             },
         )
@@ -251,9 +251,14 @@ def _last_months(now):
     return [f"{n // 12}-{n % 12 + 1:02}" for n in range(latest, latest - 12, -1)]
 
 
-def _alerts():
-    """The alert thresholds as a table: a column per window, None where one is off."""
+def _alerts(*, has_tools):
+    """The alert thresholds as a table: a column per window, None where one is off.
+
+    Without tool surfaces there is nothing that `tool_calls` could count.
+    """
     thresholds = volume_alert_thresholds()
+    if not has_tools:
+        del thresholds["tool_calls"]
     windows = sorted(
         {window for by_window in thresholds.values() for window in by_window}
     )
