@@ -664,7 +664,9 @@ def _audit_safely(**fields: Unpack[AuditFields]) -> None:
         # if the full payload is dropped by the structured logging layer.
         reason = fields.get("rejection_reason") or "<allowed>"
         logger.exception(
-            "MCP audit row write failed (reason=%s); response returned anyway",
+            "MCP audit row write failed (user pk=%s, reason=%s); response returned "
+            "anyway",
+            fields["user"].pk,
             reason,
         )
     # Single chokepoint for the per-user volume tripwire: every query —

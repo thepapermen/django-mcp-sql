@@ -220,7 +220,8 @@ DEFAULTS: dict[str, Any] = {
     "REFRESH_TOKEN_MAX_AGE_SECONDS": 0,
     # Per-user volume alerts: `{measure: {window_seconds: threshold}}`, see
     # `observability`. A measure that a consumer leaves out keeps this default;
-    # `{}` turns it off (`volume_alert_thresholds`). Rows: as many as the queries
+    # one set to `{}` is off. Read it through `volume_alert_thresholds()` only: the
+    # settings object does not merge the two. Rows: as many as the queries
     # above return with the README's `DEFAULT_LIMIT` of 10. Bytes: over twice what
     # so many rows of numbers, dates and short codes take (50 to 110 bytes each),
     # so it fires on long texts and on aggregates, which put many records in a row.

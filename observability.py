@@ -43,10 +43,15 @@ def _add(key: str, amount: int, window: int) -> int:
     """Add to the counter, which starts its window if it is new; the new total."""
     try:
         cache.add(key, 0, timeout=window)
-        return cache.incr(key, amount)
+        total = cache.incr(key, amount)
     except ValueError:  # the window ended between the two calls
         cache.add(key, 0, timeout=window)
-        return cache.incr(key, amount)
+        total = cache.incr(key, amount)
+    if total == amount:
+        # Django's Redis `incr` checks the key, then adds. If the window ends between
+        # those, it makes a key that never expires, and the alert would stay silent.
+        cache.touch(key, window)
+    return total
 
 
 # `user_id` is `object`, not a concrete pk type, on purpose: a consumer's user
@@ -94,7 +99,7 @@ def record_query_volume(
                     )
     except Exception as exc:  # noqa: BLE001 — any backend's error type
         logger.warning(
-            "MCP volume counter failed (user=%s): %s; query not counted",
+            "MCP volume counter failed (user=%s): %s; query not fully counted",
             user_id,
             type(exc).__name__,
         )

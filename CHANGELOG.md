@@ -12,18 +12,20 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 - **Alerts on returned data, on by default.** `VOLUME_ALERT_THRESHOLDS` has two more
   measures per user, `"rows"` (500 an hour, 1,500 a day) and `"bytes"` (128 KiB an hour,
   384 KiB a day). Alert only. If your users read long texts, or your `LIMITS` are higher
-  than those in the README, raise them, or a few normal queries will alert. Alerts need Redis or Memcached as the cache.
+  than those in the README, raise them, or a few normal queries will alert. Alerts need
+  Redis or Memcached as the cache.
 - The admin usage summary shows returned rows and bytes per user, and can show a
   calendar month. Queries that failed before this release have no byte count.
 
 ### Changed
 
 - `VOLUME_ALERT_THRESHOLDS` is optional, and **a measure that you leave out now has its
-  default instead of being off**; `{}` turns it off. The message says `measure=` where it
-  said `decision=`.
+  default instead of being off**. To turn one off, set it to `{}`: `{"rows": {}}`. An
+  empty `VOLUME_ALERT_THRESHOLDS` used to mean no alerts and now means all defaults; for
+  no alerts, set all four measures to `{}`. The message says `measure=` where it said
+  `decision=`.
 - A query counts toward the alerts also when its audit row could not be written.
 - When the cache is down, a query logs one WARNING, not an ERROR with a traceback.
-
 - **The parser is now PostgreSQL's own grammar**, through `postgast` (which
   bundles libpg_query), instead of sqlglot. Queries run as written, inside
   `SELECT * FROM (…) AS mcp_sql_query LIMIT n`, no longer rewritten: valid ones
@@ -71,8 +73,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 - **A failed query could return any amount of data, uncounted.** PostgreSQL quotes the
   value it cannot cast, so `string_agg(name, ',')::int` returned a whole column in the
   error text, past `HARD_LIMIT` and `BYTES_LIMIT`, and left a copy in the audit row. Only
-  columns that the role may read. 0.2.0b1 and earlier are affected. Error texts are cut
-  to 1 KiB now, in both places, and their size is in `result_bytes`. Old rows are not
+  columns that the role may read. 0.2.0b1 and earlier are affected. PostgreSQL's error
+  texts are cut to 1 KiB now, in both places, and their size is in `result_bytes`. Old rows are not
   changed; to look for such queries, in the Django shell:
 
   ```python

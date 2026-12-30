@@ -158,6 +158,19 @@ class TestReturnedData:
         assert self._alerts(caplog, 0, None, row_count=0) == []
         assert cache.get("mcp_sql:vol:bytes:3600:1") is None
 
+    def test_a_counter_never_stays_without_an_end(self, settings, monkeypatch, caplog):
+        # What Django's Redis `incr` leaves when the window ends inside it.
+        _set_thresholds(settings, {"bytes": {3600: 100}})
+
+        def incr_makes_a_key_without_expiry(key, amount):
+            cache.set(key, amount, timeout=None)
+            return amount
+
+        monkeypatch.setattr(cache, "incr", incr_makes_a_key_without_expiry)
+        self._alerts(caplog, 1)
+        key = cache.make_key("mcp_sql:vol:bytes:3600:1")
+        assert cache._expire_info[key] is not None  # LocMem
+
     def test_amount_survives_a_window_that_ends_between_the_calls(
         self, settings, monkeypatch, caplog
     ):

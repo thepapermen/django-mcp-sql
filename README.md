@@ -306,8 +306,8 @@ MCP_SQL = {
     "BAN_SELECT_STAR": True,
     "LIMITS": {"DEFAULT_LIMIT": 10, "HARD_LIMIT": 100, "BYTES_LIMIT": 256 * 1024},
     # Optional. Per-user volume alerts: {measure: {window_seconds: threshold}}.
-    # These are the defaults; a measure you leave out keeps its default, {} turns
-    # it off. Crossing one logs one ERROR; it never blocks. "allowed" / "rejected"
+    # These are the defaults, also for a measure you leave out. To turn one off, set
+    # it to {}: {"rows": {}}. Crossing one logs one ERROR; it never blocks. "allowed" / "rejected"
     # count queries. One row can hold thousands of aggregated records: only
     # "bytes" shows those.
     "VOLUME_ALERT_THRESHOLDS": {

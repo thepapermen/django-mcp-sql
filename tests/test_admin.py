@@ -1,5 +1,6 @@
 """Tests for the read-only mcp_sql audit admins + the usage-summary view."""
 
+from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from http import HTTPStatus
@@ -98,7 +99,9 @@ class TestUsageSummaryView:
         hour = {"allowed": 3, "rejected": 2, "auth": 1, "rows": 1200, "bytes": 3072}
         longer = {**hour, "allowed": 4, "rows": 1205, "bytes": 3122}
         assert row["cells"] == [hour, longer, longer]
-        assert "3.0\xa0KB" in resp.content.decode()
+        html = resp.content.decode()
+        assert "<td>1,200</td>" in html
+        assert "<td>3.0\xa0KB</td>" in html
 
     def _month(self, client, month):
         resp = client.get(self._url(), {"month": month})
@@ -130,10 +133,13 @@ class TestUsageSummaryView:
                 started_at=when,
                 row_count=rows,
             )
+            MCPAuthRejectionLog.objects.create(
+                user=user, reason=AuthRejectionReason.NO_PERM, started_at=when
+            )
         resp = self._month(admin_client, "2025-12")
         assert resp.context["period_labels"] == ["2025-12"]
         (row,) = resp.context["rows"]
-        assert [cell["rows"] for cell in row["cells"]] == [110]
+        assert [(cell["rows"], cell["auth"]) for cell in row["cells"]] == [(110, 2)]
 
     def test_selected_month_stays_selected(self, admin_client, mcp_mfa_on):
         html = " ".join(self._month(admin_client, "1999-05").content.decode().split())
@@ -160,8 +166,10 @@ class TestUsageSummaryView:
     def test_extreme_month_is_empty(self, admin_client, mcp_mfa_on, month):
         assert self._month(admin_client, month).context["rows"] == []
 
-    def test_offers_the_last_12_months(self):
-        months = _last_months(timezone.make_aware(datetime(2026, 2, 28)))  # noqa: DTZ001
+    def test_offers_the_last_12_months_of_local_time(self, settings):
+        settings.TIME_ZONE = "Europe/Berlin"
+        # Already February there.
+        months = _last_months(datetime(2026, 1, 31, 23, 30, tzinfo=UTC))
         assert (len(months), months[:3], months[-1]) == (
             12,
             ["2026-02", "2026-01", "2025-12"],

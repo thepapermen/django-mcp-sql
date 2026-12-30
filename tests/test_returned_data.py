@@ -1,6 +1,7 @@
 """How much data an account got back: error texts are bounded and counted, against a
 real PostgreSQL, since it is PostgreSQL that quotes the values."""
 
+import dataclasses
 import json
 from unittest.mock import patch
 
@@ -55,11 +56,27 @@ def test_short_error_is_whole_and_counted(query):
 
 
 def test_refused_query_echo_is_bounded_and_not_counted(query):
-    result, log = query("SELECT 1 WHERE " + "x" * 50_000 + " y y")
+    result, log = query("SELECT 1 FROM '" + "x" * 50_000 + "'")
     assert result.rejection_reason == OutcomeReason.PARSE_ERROR
+    assert result.error.endswith(TRUNCATION_MARK)
     assert len(result.error.encode()) <= MAX_ERROR
     assert len(log.error.encode()) <= MAX_ERROR
     assert (log.result_bytes, log.row_count) == (None, None)
+
+
+def test_failed_hook_is_bounded(use, superuser, readonly_alias):  # noqa: F811
+    def hook(user, profile):
+        raise RuntimeError("x" * 50_000)
+
+    profile = dataclasses.replace(use(WIDGET), session_context=hook)
+    result = run_query(
+        user=UserFactory(),
+        profile=profile,
+        raw_sql=f"SELECT name FROM {TABLE}",  # noqa: S608
+    )
+    assert result.rejection_reason == OutcomeReason.MISCONFIGURED
+    assert result.error.endswith(TRUNCATION_MARK)
+    assert MCPQueryLog.objects.get().error == result.error
 
 
 def test_unexpected_error_is_bounded_in_the_audit_row(query):

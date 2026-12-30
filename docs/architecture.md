@@ -111,7 +111,8 @@ MCP_SQL = {
     "BAN_SELECT_STAR": True,
     "LIMITS": {"DEFAULT_LIMIT": ..., "HARD_LIMIT": ..., "BYTES_LIMIT": ...},
     # {measure: {window_seconds: threshold}}. Optional: these are the defaults,
-    # a measure left out keeps its default, {} turns it off.
+    # also for a measure left out. {"rows": {}} turns that one off; no alerts at
+    # all takes {} for each of the four.
     "VOLUME_ALERT_THRESHOLDS": {
         "allowed": {3600: 50, 86400: 150},
         "rejected": {3600: 50, 86400: 150},
@@ -280,7 +281,7 @@ PostgreSQL's reading of the query, not on another project's.
   `GROUP BY`. The audit row keeps these names. Not covered: the type of an excluded
   column, as in `operator does not exist: my_enum + integer`; the table or schema at
   which a query inside a function of your own fails.
-- **Error texts are cut to 1 KiB**, for the agent and in the audit row. PostgreSQL
+- **PostgreSQL's error texts are cut to 1 KiB**, for the agent and in the audit row. PostgreSQL
   quotes the value it could not cast, however long: `string_agg(name, ',')::int`
   returned a whole column, past `HARD_LIMIT` and `BYTES_LIMIT`. A failed query can
   still tell up to 1 KiB of data, so its size is in `result_bytes` and counts toward
