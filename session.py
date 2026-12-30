@@ -51,12 +51,12 @@ _TRANSACTION_GUCS: dict[str, str] = {
 # into the dict should fail at module load, not at the next cursor open.
 _SAFE_GUC_NAME = re.compile(r"^[a-z_]+$")
 _SAFE_GUC_VALUE = re.compile(r"^[a-z0-9]+$")
-for _name, _value in EXPECTED_SESSION_GUCS.items():
+for _name, _value in {**EXPECTED_SESSION_GUCS, **_TRANSACTION_GUCS}.items():
     if not _SAFE_GUC_NAME.fullmatch(_name):
-        _msg = f"unsafe GUC name in EXPECTED_SESSION_GUCS: {_name!r}"
+        _msg = f"unsafe GUC name: {_name!r}"
         raise ValueError(_msg)
     if not _SAFE_GUC_VALUE.fullmatch(_value):
-        _msg = f"unsafe GUC value in EXPECTED_SESSION_GUCS: {_value!r}"
+        _msg = f"unsafe GUC value: {_value!r}"
         raise ValueError(_msg)
 
 # SESSION_CONTEXT hook GUC names. The hook is consumer code; its values are

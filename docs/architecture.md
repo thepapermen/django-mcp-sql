@@ -256,7 +256,7 @@ PostgreSQL's reading of the query, not on another project's.
   again and restores it. The call works on the whole process: in that moment, other
   protobuf data decoded in another thread is not protected either. Where the call is
   missing (Alpine, whose protobuf is pure Python; or a later release), such queries
-  get a `parse_error`. Lifted, deep input can crash protobuf in threads with a small
+  are refused too. All get a `parse_error` that asks for a simpler query. Lifted, deep input can crash protobuf in threads with a small
   stack: before 7.34 at 1 MiB, hence the floor; since then below about 192 KiB.
 - **More than 255 operator characters in a row are refused**, before parsing, also in a
   comment or string (a long `-----` line). PostgreSQL's scanner reads the rest of

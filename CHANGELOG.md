@@ -36,6 +36,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 - `(x).name` with a denied name stays refused, even for a real column: `x` may be a
   column with text chosen by the query, and the function would get it. Where `x` is
   a table or subquery, write `x.name`.
+- With `BAN_SELECT_STAR` on, a table's whole row inside `VALUES` is refused, as in
+  `SELECT v.column1 FROM t, LATERAL (VALUES (t)) v`: it returned every column that the
+  role may read.
 - An unexpected error in the parser now leaves an audit row and an ERROR log entry
   before it is raised.
 

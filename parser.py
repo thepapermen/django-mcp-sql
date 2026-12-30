@@ -300,8 +300,10 @@ def _parse(sql: str) -> list[Message]:
         )
     try:
         return list(_parse_tree(sql).stmts)
-    except Exception as exc:  # a syntax error, too deep, not UTF-8, ...
-        raise QueryRejectedError(OutcomeReason.PARSE_ERROR, str(exc)) from exc
+    except (postgast.PgQueryError, DecodeError, UnicodeEncodeError) as exc:
+        too_deep = isinstance(exc, DecodeError) or "stack depth" in str(exc)
+        detail = "The query is nested too deeply: simplify it" if too_deep else str(exc)
+        raise QueryRejectedError(OutcomeReason.PARSE_ERROR, detail) from exc
 
 
 def _parse_tree(sql: str) -> Any:
@@ -416,7 +418,8 @@ def _walk(root: Message) -> _Walk:
         todo += [(visible[cte.ctename].pop, False) for cte in own]
         for member, child in _children(node):
             if not select or member != "with_clause":
-                projected = in_projection or (select and member == "target_list")
+                output = select and member in ("target_list", "values_lists")
+                projected = in_projection or output
                 todo.append((child, projected))
         for cte in reversed(own):
             todo.append((partial(visible[cte.ctename].append, cte), False))
