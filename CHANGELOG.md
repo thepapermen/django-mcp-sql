@@ -5,7 +5,34 @@ All notable changes to `django-mcp-sql` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## 0.3.0 - 2026-12-30
+
+The first release that is not a beta. It closes security holes that 0.2.0b1 and
+earlier have, so please upgrade; they are under "Fixed". Until 1.0, a new minor version
+may still change the settings or the API. Such changes are listed here with the steps to
+take.
+
+### Upgrading from 0.2.0b1
+
+From 0.1.0b6 or earlier, follow "Upgrading from 0.1.0b6" below as well.
+
+1. Update your lock file: `sqlglot` goes, `postgast==0.5.0` and `protobuf>=7.34,<8` come.
+2. Check `VOLUME_ALERT_THRESHOLDS`: alerts on returned rows, returned bytes and tool calls
+   are on by default, and so is every measure that you leave out. `{"rows": {}}` turns one
+   off.
+3. If your tables are outside the schema `public`, check how your `db_table` and your
+   queries name them: the whitelist matches the schema too.
+4. If you override `mcp_sql/authorize.html`, add `{{ client_label }}` and
+   `{{ client_destination }}`.
+5. If your code uses `ctx.client_redirect` in a surface tool, write `ctx.client.redirect`.
+   If it calls `executor.run_query()`, pass `client=AuditedClient(...)` instead of
+   `client_redirect=`.
+6. If an OAuth client of your own uses the device-code grant at `/o/token/`, give it a
+   token URL of its own.
+7. Upgrade, run `migrate` (it adds `0015`) and restart every process.
+8. Run the two checks under "Fixed" in the Django shell. They look for clients that
+   registered an address on another computer, and for failed queries that returned a lot
+   of data.
 
 ### Added
 
@@ -193,6 +220,33 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 - An unexpected error in the parser or the driver, such as for a JSON number of 5,000
   digits, now leaves an audit row and an ERROR log entry before it is raised.
 - A query containing NUL or a lone UTF-16 surrogate now leaves an audit row.
+
+### Known issues
+
+The three issues that 0.2.0b1 carried over from 0.1.0b6 are fixed. Still open:
+
+- A consent form submitted while the same user is logging out can still leave a
+  working authorization code. For a password change this is closed.
+- **When Redis is down, MCP requests with a token and client registrations end in a
+  500.** `docs/architecture.md` used to say that they continue without the IP block.
+- With `BAN_SELECT_STAR` on, a query can still return whole rows through the alias of a
+  join in parentheses and, on PostgreSQL 18, through `x.max` or `x.min`. It gets only
+  columns that the role may read.
+- With refresh tokens on: a user removed and added back continues an old sign-in
+  if no client tried to refresh it in between. Two refreshes sent at once with
+  the same token end that sign-in. If `cleartokens` runs on a schedule, a stolen
+  refresh token is only noticed within `REFRESH_TOKEN_EXPIRE_SECONDS`.
+- The read-only transaction covers tables and sequences. A function can still
+  act outside it (for example through `dblink`), send a `NOTIFY` and, before
+  PostgreSQL 16, write large objects.
+- Logout and a password change end all access only at PostgreSQL's default READ
+  COMMITTED isolation.
+- A signed-in user who changes the consent form by hand can get a 500 or, with Cancel, a
+  redirect to an address of their choice. It needs their own CSRF token.
+- Anonymous requests to `/o/register` and `/o/token/` can make the server hash a client
+  secret, which costs about as much as a login attempt.
+- What a query can still learn about names is listed in `docs/architecture.md`, "Names are
+  protected too".
 
 ## 0.2.0b1 - 2026-12-29
 

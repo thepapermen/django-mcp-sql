@@ -80,9 +80,9 @@ jobs:
 
   # Mirror each PyPI publish in the repo's "Releases" tab. Runs only after a
   # successful `pypi` upload, so a Release never points at a version that
-  # failed to publish. The notes come from the ANNOTATED tag's own message
-  # (`git tag -a v<version> -m ...` — see RELEASING.md), not the CHANGELOG or
-  # an auto-generated commit list; the built sdist + wheel are attached.
+  # failed to publish. The notes are the ANNOTATED tag's own message (see
+  # RELEASING.md and release-notes.sh), not the CHANGELOG or an auto-generated
+  # commit list; the built sdist + wheel are attached.
   github-release:
     needs: pypi
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -93,9 +93,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # Full fetch so the annotated tag object (its message) is present
-          # for `--notes-from-tag`.
-          fetch-depth: 0
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
@@ -111,9 +108,10 @@ jobs:
           case "$tag" in
             *a*|*b*|*rc*) prerelease=--prerelease ;;
           esac
+          .github/scripts/release-notes.sh > "$RUNNER_TEMP/notes.md"
           gh release create "$tag" \
             --title "$tag" \
-            --notes-from-tag \
+            --notes-file "$RUNNER_TEMP/notes.md" \
             --verify-tag \
             $prerelease \
             dist/*

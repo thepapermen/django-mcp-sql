@@ -46,12 +46,11 @@ def _ip_key(scope: str, ip: str) -> str:
 def is_ip_blocked(ip: str, *, scope: str, threshold: int) -> bool:
     """Return True when this IP's per-IP counter for `scope` is at/over threshold.
 
-    One Redis GET, no DB I/O. Fail-open on Redis trouble: a cache outage
-    returns False so a blip cannot accidentally lock everyone out (the
-    downstream path runs normally). Catch is narrowed to
-    `ConnectionError, ValueError` (Redis outage / TTL-evicted-key race);
-    a misconfigured threshold surfaces as a normal comparison error, not a
-    silent fail-open.
+    One Redis GET, no DB I/O. With Redis down this raises, and the request
+    fails: a Redis client's exceptions are its own, not the built-in
+    `ConnectionError` caught here (that one still returns False). Do not widen
+    the catch to let requests through: without the cache there is no IP block,
+    no `CALL_LIMIT` and no volume alert.
     """
     try:
         count = cache.get(_ip_key(scope, ip)) or 0
@@ -63,7 +62,8 @@ def is_ip_blocked(ip: str, *, scope: str, threshold: int) -> bool:
 def record_attempt(ip: str, *, scope: str, window: int, threshold: int) -> int:
     """Increment this IP's per-`scope` fixed-window counter; return the new count.
 
-    Returns the new per-IP count (0 on cache failure). Emits exactly one
+    Returns the new per-IP count (0 on an error caught here; a Redis client's
+    own errors are raised, see `is_ip_blocked`). Emits exactly one
     operator `WARNING` at the threshold-crossing transition so the silent
     block is at least visible in log aggregation when it engages — and not
     on every subsequent blocked request (callers short-circuit via
@@ -71,8 +71,8 @@ def record_attempt(ip: str, *, scope: str, window: int, threshold: int) -> int:
     attempt and not extended by later ones).
 
     `cache.add(key, 0, timeout=window)` is the race-safe SETNX seed that
-    fixes the TTL once; `cache.incr` is an atomic INCRBY. Failure is logged
-    at WARNING (sub-Sentry) so a cache outage doesn't become an event flood.
+    fixes the TTL once; `cache.incr` is an atomic INCRBY. A key that
+    expires between the two is a `ValueError`: logged at WARNING, uncounted.
 
     No global cross-IP counter is kept: the per-user volume tripwire
     (`mcp_sql.observability`, reading `MCPQueryLog`) is the intended

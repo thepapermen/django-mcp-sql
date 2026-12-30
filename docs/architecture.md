@@ -724,8 +724,10 @@ can skip the checks below:
 - `CALL_LIMIT` (optional): a fixed-window budget per (surface, user) in the
   Django cache (`cache.add` + `cache.incr`, like `throttle`); once spent the
   row is `rejected` / `call_limit`, the tool does not run, and the agent gets
-  a `ToolError` saying so. Fail-open on any cache error (WARNING with the
-  traceback; a backend raises its client library's own exception types).
+  a `ToolError` saying so. With Redis down no call gets this far:
+  authentication fails first (see "Throttling & proxy trust"). If the cache
+  fails only at this counter, the call is allowed, with a WARNING and the
+  traceback.
   Needs a shared cache backend in production, like the IP block.
 - A `ToolError` the tool raises reaches the agent; any other exception is
   logged (`logger.exception`) and answered with a generic message, so server
@@ -1114,13 +1116,13 @@ The load-bearing invariants and footguns, grouped by layer:
   here — the MCP cohort is small (active users with MFA + the perm), so
   the bar to silently block a legitimate user is `THRESHOLD` failed
   probes from the shared egress within the window; if it ever materialises
-  raise `BAD_TOKEN_IP_THRESHOLD`. Cache-outage posture: fail-open —
-  `throttle.is_ip_blocked` returns False, downstream DOT runs normally
-  (legitimate users keep working, bad-token traffic resumes at full
-  volume — same as if the block feature were off). The outage surfaces
-  through the cache backend's own health monitoring and the one-shot
-  `MCP <scope> counter increment failed` WARNING from
-  `throttle.record_attempt`, not through any mcp_sql-maintained counter.
+  raise `BAD_TOKEN_IP_THRESHOLD`. Cache-outage posture: **with Redis down, requests
+  fail.** A Redis client raises exceptions of its own, which `throttle` does
+  not catch (only Python's `ConnectionError`, and then it lets the request
+  through), so a request with a token and a client registration end in a 500
+  until Redis is back. A request without a token still gets its 401. Do not
+  "fix" this by letting them through: without the cache there is no IP block,
+  no `CALL_LIMIT` and no volume alert.
 
 - **Discovery views trust `ALLOWED_HOSTS` + `SECURE_PROXY_SSL_HEADER`.**
   `views/discovery.py` builds absolute URLs from `request.scheme` and

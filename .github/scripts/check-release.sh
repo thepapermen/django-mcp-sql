@@ -32,6 +32,13 @@ if $on_tag; then
   type=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq .object.type)
   if [[ $type != tag ]]; then
     error "$GITHUB_REF_NAME is a lightweight tag. Use 'git tag -a': its message becomes the release notes."
+  else
+    notes=$(.github/scripts/release-notes.sh)
+    if [[ -z ${notes//[[:space:]]/} ]]; then
+      error "The tag $GITHUB_REF_NAME has no message. It becomes the release notes."
+    fi
+    # For whoever approves the upload: the run's page shows it.
+    printf '# Release notes of %s\n\n%s\n' "$GITHUB_REF_NAME" "$notes" >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
   fi
 
   commit=$(git rev-parse HEAD)
