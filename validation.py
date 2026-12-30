@@ -122,7 +122,8 @@ class McpSqlSettings(TypedDict):
     SCOPE: NotRequired[str]
     DB_ALIAS: NotRequired[str]
     # `{measure: {window_seconds: threshold}}`: "allowed" / "rejected" queries,
-    # returned "rows" / "bytes". Absent measure = default, `{}` = off.
+    # returned "rows" / "bytes", "tool_calls" on tool surfaces. Absent measure =
+    # default, `{}` = off.
     VOLUME_ALERT_THRESHOLDS: NotRequired[dict[str, dict[int, int]]]
     # Opt-in cloud clients. Empty / absent = feature off.
     CLOUD_CLIENTS: NotRequired[list[CloudClientEntry]]
@@ -144,7 +145,7 @@ _PG_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 # The first two mirror `MCPQueryLog.DECISION_*`; hardcoded so this validator stays
 # model-free (it runs at `ready()` purely on the settings dict).
-_VOLUME_MEASURES = frozenset({"allowed", "rejected", "rows", "bytes"})
+_VOLUME_MEASURES = frozenset({"allowed", "rejected", "rows", "bytes", "tool_calls"})
 
 
 def _validate_volume_alert_thresholds(

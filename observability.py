@@ -1,4 +1,4 @@
-"""Per-user volume alerts: how many queries, and how much data they returned.
+"""Per-user volume alerts: queries, the data they returned, and tool calls.
 
 Synchronous, in-request fixed-window counters (Django cache) that emit exactly
 one `logger.error` per (user, measure, window) when a threshold is crossed.
@@ -9,11 +9,13 @@ integration turns it into an event; this package never imports `sentry_sdk`
 The measures: `allowed` and `rejected` queries, and the `rows` and `bytes` that
 `run_query` returned, as in `MCPQueryLog.row_count` / `result_bytes`. Bytes is the
 one that aggregates cannot dodge: `string_agg` puts thousands of records in a row.
+`tool_calls` are the calls on all tool surfaces together, also those that `CALL_LIMIT`
+refused; what a tool returns is not measured.
 
-This is an ALERT, not a block: `record_query_volume` never refuses a query. It is
-on by default; thresholds come from `conf.volume_alert_thresholds`.
+This is an ALERT, not a block: nothing here refuses a query or a call. It is on by
+default; thresholds come from `conf.volume_alert_thresholds`.
 
-`executor._audit_safely` calls it for every query, also when the audit row could not
+`executor._audit_safely` reports every query, also when the audit row could not
 be written — the agent gets the data anyway. The metadata tools count as `allowed`.
 (An executor-misconfig counts as `rejected` too; it is independently escalated via
 its own `logger.error`, so the extra increment is accepted noise.)
@@ -65,19 +67,29 @@ def record_query_volume(
     result_bytes: int | None = None,
     user_label: str = "",
 ) -> None:
-    """Count one query, and the data it returned, toward this user's windows.
+    """Count one query, and the data it returned, toward this user's windows."""
+    amounts = {decision: 1, "rows": row_count or 0, "bytes": result_bytes or 0}
+    _count(user_id, amounts, user_label)
 
-    A window starts at the user's first query in it. One `logger.error` when a
-    counter reaches its threshold; an amount can jump over it, so the check is that
-    this query crossed it.
 
-    Fail-open: on any cache error, one WARNING and the rest of this query goes
-    uncounted — each further call could wait for the same dead server. The clients
-    raise their own exception types, so the `except` is broad.
+def record_tool_call(*, user_id: object, user_label: str = "") -> None:
+    """Count one call on a tool surface toward this user's windows."""
+    _count(user_id, {"tool_calls": 1}, user_label)
+
+
+def _count(user_id: object, amounts: dict[str, int], user_label: str) -> None:
+    """Add each measure's amount to its counters, and alert on a crossing.
+
+    A window starts at the first amount in it. One `logger.error` when a counter
+    reaches its threshold; an amount can jump over it, so the check is that this one
+    crossed it.
+
+    Fail-open: on any cache error, one WARNING and the rest goes uncounted — each
+    further cache call could wait for the same dead server. The clients raise their
+    own exception types, so the `except` is broad.
 
     `user_label` (`get_username()`) is only for the message.
     """
-    amounts = {decision: 1, "rows": row_count or 0, "bytes": result_bytes or 0}
     thresholds = volume_alert_thresholds()
     try:
         for measure, amount in amounts.items():
@@ -89,7 +101,7 @@ def record_query_volume(
                     logger.error(
                         "MCP query-volume tripwire: user=%s (pk=%s) measure=%s "
                         "reached %d within a %ds window (threshold=%d) — alert "
-                        "only, the query was not blocked.",
+                        "only, it blocks nothing.",
                         user_label or "?",
                         user_id,
                         measure,
@@ -99,7 +111,7 @@ def record_query_volume(
                     )
     except Exception as exc:  # noqa: BLE001 — any backend's error type
         logger.warning(
-            "MCP volume counter failed (user=%s): %s; query not fully counted",
+            "MCP volume counter failed (user=%s): %s; not fully counted",
             user_id,
             type(exc).__name__,
         )

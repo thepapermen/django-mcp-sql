@@ -225,11 +225,13 @@ DEFAULTS: dict[str, Any] = {
     # above return with the README's `DEFAULT_LIMIT` of 10. Bytes: over twice what
     # so many rows of numbers, dates and short codes take (50 to 110 bytes each),
     # so it fires on long texts and on aggregates, which put many records in a row.
+    # Tool calls: twice the queries, as agents often call a small tool once per item.
     "VOLUME_ALERT_THRESHOLDS": {
         "allowed": {3600: 50, 86400: 150},
         "rejected": {3600: 50, 86400: 150},
         "rows": {3600: 500, 86400: 1_500},
         "bytes": {3600: 128 * 1024, 86400: 384 * 1024},
+        "tool_calls": {3600: 100, 86400: 300},
     },
     # === OAuth identifiers ===
     #

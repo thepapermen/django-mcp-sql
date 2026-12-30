@@ -14,6 +14,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   384 KiB a day). Alert only. If your users read long texts, or your `LIMITS` are higher
   than those in the README, raise them, or a few normal queries will alert. Alerts need
   Redis or Memcached as the cache.
+- **An alert on tool-surface calls, on by default**: `"tool_calls"` in the same setting,
+  100 an hour and 300 a day per user, over all surfaces. It also counts calls that
+  `CALL_LIMIT` refused. Alert only; what a tool returns is not measured.
 - The admin usage summary shows returned rows and bytes per user, and can show a
   calendar month. Below it: the alert limits, and how many rows or pages of text they
   are. Queries that failed before this release have no byte count.
@@ -23,7 +26,7 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 - `VOLUME_ALERT_THRESHOLDS` is optional, and **a measure that you leave out now has its
   default instead of being off**. To turn one off, set it to `{}`: `{"rows": {}}`. An
   empty `VOLUME_ALERT_THRESHOLDS` used to mean no alerts and now means all defaults; for
-  no alerts, set all four measures to `{}`. The message says `measure=` where it said
+  no alerts, set all five measures to `{}`. The message says `measure=` where it said
   `decision=`.
 - A query counts toward the alerts also when its audit row could not be written.
 - When the cache is down, a query logs one WARNING, not an ERROR with a traceback.

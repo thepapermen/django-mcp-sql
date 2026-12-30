@@ -551,8 +551,9 @@ unaudited. `client_ip` is left empty when `REMOTE_ADDR` is not one address
 (e.g. a forwarded list your proxy setup passes through). Filter the admin by
 the surface name. (A call whose arguments do not fit
 the tool's signature is refused by FastMCP before it reaches the tool and
-leaves no row.) Surface rows do not count toward the query-volume
-tripwires; `CALL_LIMIT` bounds a surface's volume.
+leaves no row.) Calls count toward their own per-user alert, `tool_calls` in
+`VOLUME_ALERT_THRESHOLDS`, not toward the query ones; `CALL_LIMIT` is what blocks. What
+a tool returns is not measured.
 
 ## Revoking access
 
@@ -741,10 +742,11 @@ minted (see [Revoking access](#revoking-access)).
 
 The volume tripwire fires when a user crosses an hourly/daily threshold
 (`MCP_SQL["VOLUME_ALERT_THRESHOLDS"]`). `measure=` in the message says of what:
-`allowed` or `rejected` queries, or returned `rows` or `bytes`. Many bytes with few
+`allowed` or `rejected` queries, returned `rows` or `bytes`, or `tool_calls` on your
+tool surfaces. Many bytes with few
 rows means aggregates such as `string_agg`, or failed queries whose error text
 quotes data: read the queries. It is an
-ALERT only — the query was not blocked. Open the [usage summary](#auditing-usage)
+ALERT only — it blocks nothing. Open the [usage summary](#auditing-usage)
 to see the user's recent volume, then either revoke their tokens if the
 activity looks abusive, or raise the threshold if it is legitimate heavy use
 (MCP agents are greedy; the defaults are deliberately generous).

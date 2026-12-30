@@ -6,6 +6,7 @@ The surface under test is `pricing` (`conftest.configure_surface`), backed by
 `mcp_sql.tests.testapp.surface_tools`.
 """
 
+import dataclasses
 import json
 import logging
 from http import HTTPStatus
@@ -16,13 +17,13 @@ from urllib.parse import urlparse
 
 import pytest
 from asgiref.sync import async_to_sync
+from django.core.cache import cache
 from django.core.exceptions import ImproperlyConfigured
 from django.db import DatabaseError
 from django.db import connections
 from django.urls import reverse
 from django.utils import timezone
 from mcp.server.fastmcp import FastMCP
-from mcp_sql import executor
 from mcp_sql import surfaces
 from mcp_sql.conf import CallLimit
 from mcp_sql.conf import ToolSurface
@@ -1017,27 +1018,49 @@ def test_run_sync_closes_connections(monkeypatch):
 
 
 @pytest.mark.django_db
-def test_surface_rows_stay_out_of_the_volume_tripwire(
-    tool_surface, surface_user, mcp_user, monkeypatch
+@pytest.mark.usefixtures("_isolated_mcp_cache")
+def test_calls_have_their_own_volume_alert(
+    tool_surface, surface_user, settings, caplog
 ):
-    counted = []
-    monkeypatch.setattr(
-        "mcp_sql.observability.record_query_volume",
-        lambda **kwargs: counted.append(kwargs["user_id"]),
+    settings.MCP_SQL = {
+        **settings.MCP_SQL,
+        "VOLUME_ALERT_THRESHOLDS": {"tool_calls": {3600: 2}},
+    }
+    surface = dataclasses.replace(
+        tool_surface, call_limit=CallLimit(calls=1, window_seconds=60)
     )
+    ctx = SurfaceContext(
+        user=surface_user,
+        surface=surface,
+        token_id="1",  # noqa: S106 — opaque DB id, not a credential
+        client_ip=None,
+    )
+    assert surfaces._record_call(ctx, "echo", {}) is None
+    assert caplog.records == []
+    # A call that CALL_LIMIT refuses counts too.
+    assert surfaces._record_call(ctx, "echo", {}) == surface.call_limit
+    (record,) = caplog.records
+    assert f"(pk={surface_user.pk}) measure=tool_calls reached 2" in record.getMessage()
+    # Apart from the SQL queries.
+    assert cache.get(f"mcp_sql:vol:allowed:3600:{surface_user.pk}") is None
+
+
+@pytest.mark.django_db
+def test_a_cache_failure_does_not_stop_the_call(
+    tool_surface, surface_user, monkeypatch
+):
+    def boom(*args, **kwargs):
+        raise ConnectionError
+
+    monkeypatch.setattr(cache, "add", boom)
     ctx = SurfaceContext(
         user=surface_user,
         surface=tool_surface,
         token_id="1",  # noqa: S106 — opaque DB id, not a credential
         client_ip=None,
     )
-    assert surfaces._record_call(ctx, "echo", {"text": "a"}) is None
+    assert surfaces._record_call(ctx, "echo", {}) is None
     assert MCPQueryLog.objects.get().profile == SURFACE_NAME
-    assert counted == []
-    # The SQL surface's own metadata-tool rows still count.
-    profile = next(iter(mcp_sql_settings.profiles().values()))
-    executor.audit_tool_call(user=mcp_user, profile=profile, tool="list_tables")
-    assert counted == [mcp_user.pk]
 
 
 def test_audit_arguments_bounded_and_storable():

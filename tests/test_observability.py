@@ -15,8 +15,11 @@ from mcp_sql.conf import DEFAULTS
 
 def _set_thresholds(settings, mapping):
     """Only these measures; the others are off."""
-    mapping = {"allowed": {}, "rejected": {}, "rows": {}, "bytes": {}, **mapping}
-    settings.MCP_SQL = {**settings.MCP_SQL, "VOLUME_ALERT_THRESHOLDS": mapping}
+    off = {measure: {} for measure in DEFAULTS["VOLUME_ALERT_THRESHOLDS"]}
+    settings.MCP_SQL = {
+        **settings.MCP_SQL,
+        "VOLUME_ALERT_THRESHOLDS": {**off, **mapping},
+    }
 
 
 @pytest.mark.usefixtures("_isolated_mcp_cache")

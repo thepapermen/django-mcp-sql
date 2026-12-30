@@ -76,6 +76,7 @@ from mcp.server.fastmcp.utilities.func_metadata import func_metadata
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from mcp_sql import fencing
+from mcp_sql import observability
 from mcp_sql.models import MCPQueryLog
 from mcp_sql.models import storable_text
 from mcp_sql.schemas import OutcomeReason
@@ -260,10 +261,10 @@ def _record_call(
     a tool that may act. If the insert fails — for ANY reason, a database
     error or a value the driver cannot adapt — the call is refused with a
     generic `ToolError` and the tool does not run: no call without its row,
-    and no error text in front of the agent. Written
-    here rather than through `_audit_safely`, the row also stays out of the
-    per-user query-volume tripwire, whose thresholds are tuned for SQL
-    traffic (`CALL_LIMIT` is a surface's volume control).
+    and no error text in front of the agent.
+
+    A recorded call, refused or not, counts toward the per-user `tool_calls` alert,
+    apart from the SQL queries.
     """
     within_budget = _consume_call_budget(ctx)
     try:
@@ -295,6 +296,9 @@ def _record_call(
         )
         msg = f"{tool} was not run: the audit log is unavailable. Try again later."
         raise ToolError(msg) from None
+    observability.record_tool_call(
+        user_id=ctx.user.pk, user_label=ctx.user.get_username()
+    )
     # The budget can only be spent when a CALL_LIMIT is set.
     return None if within_budget else ctx.surface.call_limit
 

@@ -15,6 +15,7 @@ from django.utils import timezone
 from mcp_sql.admin import MCPAuthRejectionLogAdmin
 from mcp_sql.admin import MCPQueryLogAdmin
 from mcp_sql.admin import _last_months
+from mcp_sql.conf import DEFAULTS
 from mcp_sql.models import MCPAuthRejectionLog
 from mcp_sql.models import MCPQueryLog
 from mcp_sql.schemas import AuthRejectionReason
@@ -207,6 +208,7 @@ class TestUsageSummaryView:
                 ("rejected", [None, 50, 150]),
                 ("rows", [None, 500, 1_500]),
                 ("bytes", [2048, None, None]),
+                ("tool_calls", [None, 100, 300]),
             ],
         }
         assert resp.context["sizes"] == {
@@ -219,7 +221,7 @@ class TestUsageSummaryView:
         }
 
     def test_all_alerts_off(self, admin_client, mcp_mfa_on, settings):
-        off = {"allowed": {}, "rejected": {}, "rows": {}, "bytes": {}}
+        off = {measure: {} for measure in DEFAULTS["VOLUME_ALERT_THRESHOLDS"]}
         self._set_alerts(settings, off)
         resp = admin_client.get(self._url())
         assert "All alerts are off." in resp.content.decode()

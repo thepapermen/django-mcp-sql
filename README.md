@@ -131,7 +131,7 @@ applies. See
 [docs/architecture.md → Tool surfaces](docs/architecture.md#tool-surfaces).
 
 **Observability** — per-user volume alerts, on by default: queries, returned
-rows and returned bytes per hour and day (one `ERROR` per threshold of
+rows, returned bytes and tool-surface calls per hour and day (one `ERROR` per threshold of
 `VOLUME_ALERT_THRESHOLDS` crossed; alerts, never blocks; needs Redis or
 Memcached as the cache), an `ERROR` when a user is added to the MCP permission group,
 and read-only Django admin browsers for both audit tables plus a per-user
@@ -148,9 +148,12 @@ When you get an alert, with the defaults:
 | Rejected queries | 50 | 150 |
 | Returned rows | 500 | 1,500 |
 | Returned data | 128 KB | 384 KB |
+| Tool calls | 100 | 300 |
 
 An alert never blocks anyone. A lot of data in few rows means long texts, many
-records packed into one row, or failed queries whose error quotes data. To change a limit, set that measure in
+records packed into one row, or failed queries whose error quotes data. Tool calls are
+those on your [tool surfaces](docs/architecture.md#tool-surfaces), all together; what
+they return is not measured. To change a limit, set that measure in
 `VOLUME_ALERT_THRESHOLDS`; `{}` as its value turns it off.
 
 How much data is that?
@@ -339,6 +342,7 @@ MCP_SQL = {
         "rejected": {3600: 50, 86400: 150},
         "rows": {3600: 500, 86400: 1_500},
         "bytes": {3600: 128 * 1024, 86400: 384 * 1024},
+        "tool_calls": {3600: 100, 86400: 300},
     },
     "BAD_TOKEN_IP_THRESHOLD": 100,
     "BAD_TOKEN_IP_WINDOW_SECONDS": 21600,
