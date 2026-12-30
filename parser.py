@@ -54,15 +54,6 @@ NAME_LOOKUP_TYPES: frozenset[str] = frozenset(
         "regtype",
     }
 )
-# PostgreSQL's own types that are not a table's. Not all of them: the executor looks
-# up any other type in the catalog.
-PLAIN_TYPES: frozenset[str] = frozenset(
-    """bit bool box bpchar bytea char cidr circle date daterange float4 float8 inet
-    int2 int4 int4range int8 int8range interval json jsonb jsonpath line lseg macaddr
-    money name numeric numrange oid path point polygon regconfig regdictionary text
-    time timestamp timestamptz timetz tsquery tsrange tstzrange tsvector uuid varbit
-    varchar xml""".split()  # noqa: SIM905
-)
 DENIED_FUNCTIONS_EXACT: frozenset[str] = frozenset(
     {
         "copy",
@@ -119,8 +110,10 @@ DENIED_FUNCTIONS_EXACT: frozenset[str] = frozenset(
         "obj_description",
         "oidvectortypes",
         "shobj_description",
-        # `regclass(x)` is a cast; `regclassin(x)` and `regclassout(x)` do the same.
+        # `regclass(x)` and `_regclass(x)` are casts; the others do the same.
         *(t + end for t in NAME_LOOKUP_TYPES for end in ("", "in", "out", "send")),
+        *(start + t for t in NAME_LOOKUP_TYPES for start in ("_", "to_")),
+        "to_regtypemod",
         # Take the number of any type.
         "array_in",
         "domain_in",
@@ -142,7 +135,6 @@ DENIED_FUNCTIONS_PREFIX: tuple[str, ...] = (
     "pg_",
     "has_",
     "crosstab_",
-    "to_reg",
 )
 # tablefunc's `crosstab`, `crosstab2`, ... and an operator's own `crosstab<N>`.
 _CROSSTAB = re.compile(r"crosstab[0-9]*")
@@ -236,6 +228,8 @@ _POSITION_FIELDS: frozenset[str] = frozenset(
 _WRAPPER = "SELECT * FROM ({}\n) AS mcp_sql_query LIMIT {}"
 
 Relation: TypeAlias = tuple[str, str]
+# The schema, if written, and the whole name, quoted.
+TypeRef: TypeAlias = tuple[str | None, str]
 # The columns that a FROM item surely has.
 Columns: TypeAlias = frozenset[str | None]
 
@@ -255,8 +249,10 @@ class ParsedQuery:
     # The statement as written, without its `;`.
     normalized_sql: str
     referenced_tables: set[str]
-    # Types that may be a table's, quoted: only the catalog can tell.
-    unknown_types: list[str]
+    # Only the catalog can tell which of these are a table's; see `executor`.
+    types: list[TypeRef]
+    # `f(x)` and `(x).f` are casts if `f` is a type and no such function exists.
+    maybe_types: list[TypeRef]
 
 
 def parse_and_validate(
@@ -294,11 +290,15 @@ def parse_and_validate(
     referenced = _check_tables(walk, allowed_tables)
     calls = _calls_as_fields(walk)
     _check_functions(walk, calls)
-    unknown_types = _check_types(walk)
+    types = _check_types(walk)
     if ban_select_star:
         _check_whole_rows(walk, calls)
     text = _statement_text(raw_sql, statements[0])
-    return ParsedQuery(root, text, referenced, unknown_types)
+    maybe_types = [
+        *(_type_ref(c.funcname) for c in walk.of(pb.FuncCall) if len(c.args) == 1),
+        *((None, _quoted(name)) for row, name in calls if row == "(...)"),
+    ]
+    return ParsedQuery(root, text, referenced, types, maybe_types)
 
 
 def render_checked(parsed: ParsedQuery, limit: int) -> str:
@@ -532,19 +532,21 @@ def _check_tables(walk: _Walk, allowed_tables: Collection[str]) -> set[str]:
     return referenced
 
 
-def _check_types(walk: _Walk) -> list[str]:
-    unknown: dict[str, None] = {}  # an ordered set
-    for used in walk.of(pb.TypeName):
-        names = [name or "" for name in _names(used.names)]
-        plain = names[-1].removeprefix("_")  # `_text` is `text[]`
-        if plain in NAME_LOOKUP_TYPES:
+def _check_types(walk: _Walk) -> list[TypeRef]:
+    types = walk.of(pb.TypeName)
+    for used in types:
+        name = _names(used.names)[-1] or ""
+        if name.removeprefix("_") in NAME_LOOKUP_TYPES:  # `_text` is `text[]`
             _reject(
                 OutcomeReason.SYSTEM_SCHEMA,
-                f"Type '{names[-1]}' looks up names in the catalog: not allowed",
+                f"Type '{name}' looks up names in the catalog: not allowed",
             )
-        if plain not in PLAIN_TYPES or names[:-1] not in ([], ["pg_catalog"]):
-            unknown[".".join(map(_quoted, names))] = None
-    return list(unknown)
+    return [_type_ref(used.names) for used in types]
+
+
+def _type_ref(parts: Iterable[Message]) -> TypeRef:
+    names = [name or "" for name in _names(parts)]
+    return names[-2] if names[1:] else None, ".".join(map(_quoted, names))
 
 
 def _quoted(name: str) -> str:

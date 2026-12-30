@@ -29,6 +29,8 @@ from mcp_sql.grants import restricted_tables
 from mcp_sql.grants import tables_open_beyond
 from mcp_sql.models import MCPQueryLog
 from mcp_sql.models import storable_text
+from mcp_sql.parser import NAME_LOOKUP_TYPES
+from mcp_sql.parser import ParsedQuery
 from mcp_sql.parser import QueryRejectedError
 from mcp_sql.parser import extract_limit
 from mcp_sql.parser import parse_and_validate
@@ -50,6 +52,8 @@ logger = logging.getLogger(__name__)
 
 PG_QUERY_CANCELED_SQLSTATE = "57014"
 PG_INSUFFICIENT_PRIVILEGE_SQLSTATE = "42501"
+PG_AMBIGUOUS_COLUMN_SQLSTATE = "42702"
+PG_UNDEFINED_COLUMN_SQLSTATE = "42703"
 PER_CELL_BYTE_CAP = 4096
 TRUNCATION_MARK = "…[truncated]"
 
@@ -225,7 +229,7 @@ def run_query(  # noqa: C901, PLR0911, PLR0913, PLR0915 — linear audited pipel
         ):
             enter_readonly_session(cur, role=profile.role, session_context=session_ctx)
             verify_column_rights(cur, profile)
-            _refuse_table_types(cur, parsed.unknown_types)
+            _refuse_table_types(cur, parsed)
             cur.execute(wrapped_sql)
             raw_rows = cur.fetchall()
             columns = [c.name for c in cur.description] if cur.description else []
@@ -262,8 +266,8 @@ def run_query(  # noqa: C901, PLR0911, PLR0913, PLR0915 — linear audited pipel
                 "limits declared for this server's tables."
             ),
         )
-    # Not only `DatabaseError`: the driver raises others for a value that Python
-    # cannot hold, such as a JSON number of 5,000 digits.
+    # Not only `DatabaseError`: the driver raises others, for example for a value that
+    # Python cannot hold, such as a JSON number of 5,000 digits.
     except Exception as exc:
         duration_ms = (perf_counter_ns() - t0) // 1_000_000
         expected = isinstance(exc, DatabaseError)
@@ -290,13 +294,13 @@ def run_query(  # noqa: C901, PLR0911, PLR0913, PLR0915 — linear audited pipel
             error=str(exc) if expected else f"Unexpected error: {exc!r}",
         )
         if not expected:
-            logger.exception("MCP query failed while its result was read")
+            logger.exception("MCP query failed unexpectedly")
             raise
         return QueryResult(
             rejection_reason=reason,
             hint=HINTS["column_rights" if column_denied else reason],
             duration_ms=duration_ms,
-            error=str(exc),
+            error=_agent_error(exc, profile),
         )
     duration_ms = (perf_counter_ns() - t0) // 1_000_000
 
@@ -432,38 +436,67 @@ def verify_column_rights(cur: "CursorWrapper", profile: Profile) -> None:
         raise GrantsReconcileError(msg)
 
 
-def _refuse_table_types(cur: "CursorWrapper", types: list[str]) -> None:
+def _refuse_table_types(cur: "CursorWrapper", parsed: ParsedQuery) -> None:
     """Refuse a table or view used as a type: `json_populate_record(NULL::t, '{}')`
     lists the columns of any table, whatever the role may read.
 
-    Follows arrays and domains. A type that does not exist gets the same answer, so
-    that it does not tell which tables exist."""
-    if not types:
+    Follows arrays, domains, composite types and ranges. A type that does not exist
+    or is out of reach gets the same answer: it does not tell which tables exist."""
+    refs = dict.fromkeys(parsed.types, True)
+    for ref in parsed.maybe_types:
+        refs.setdefault(ref, False)
+    if not refs:
         return
     cur.execute(
         """
-        WITH RECURSIVE used (name, id) AS (
-            SELECT name, pg_catalog.to_regtype(name)::oid
-            FROM pg_catalog.unnest(%s::text[]) AS name
+        WITH RECURSIVE named AS (
+            SELECT name, sure, CASE WHEN schema IS NULL OR EXISTS (
+                SELECT FROM pg_catalog.pg_namespace
+                WHERE nspname = schema::name
+                AND pg_catalog.has_schema_privilege(oid, 'USAGE')
+            ) THEN pg_catalog.to_regtype(name)::oid END AS id
+            FROM unnest(%s::text[], %s::text[], %s::bool[])
+                AS u (schema, name, sure)
+        ), used AS (
+            SELECT name, id FROM named
             UNION
             SELECT used.name, inner_id
             FROM used
-            JOIN pg_catalog.pg_type t ON t.oid = used.id
-            CROSS JOIN LATERAL (VALUES (t.typelem), (t.typbasetype)) AS v (inner_id)
+            CROSS JOIN LATERAL (
+                SELECT unnest(ARRAY[typelem, typbasetype])
+                FROM pg_catalog.pg_type WHERE oid = used.id
+                UNION ALL
+                SELECT rngsubtype FROM pg_catalog.pg_range
+                WHERE used.id IN (rngtypid, rngmultitypid)
+                UNION ALL
+                SELECT atttypid
+                FROM pg_catalog.pg_attribute a
+                JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+                WHERE c.reltype = used.id AND c.relkind = 'c' AND NOT a.attisdropped
+            ) AS inside (inner_id)
         )
-        SELECT used.name
-        FROM used
+        SELECT named.name
+        FROM named
+        JOIN used USING (name)
         LEFT JOIN pg_catalog.pg_type t ON t.oid = used.id
         LEFT JOIN pg_catalog.pg_class c ON c.oid = t.typrelid
-        WHERE used.id IS NULL OR c.relkind <> 'c'
+        WHERE (sure AND named.id IS NULL)
+        -- A call never casts to a table itself: `count(x)`, with a table `count`.
+        OR (c.relkind <> 'c' AND (sure OR used.id <> named.id))
+        OR (t.typname = ANY(%s) AND t.typnamespace = 'pg_catalog'::regnamespace)
         LIMIT 1
         """,
-        [types],
+        [
+            [schema for schema, _ in refs],
+            [name for _, name in refs],
+            list(refs.values()),
+            list(NAME_LOOKUP_TYPES),
+        ],
     )
     if row := cur.fetchone():
         raise QueryRejectedError(
             OutcomeReason.DISALLOWED_CONSTRUCT,
-            f"Type {row[0]} does not exist, or is a table or view: "
+            f"Type {row[0]} does not exist, or is or contains a table or view: "
             "those cannot be used as a type",
         )
 
@@ -645,6 +678,18 @@ def pgcode(exc: BaseException) -> str | None:
         return code
     diag = getattr(getattr(exc, "__cause__", None), "diag", None)
     return getattr(diag, "sqlstate", None)
+
+
+def _agent_error(exc: BaseException, profile: Profile) -> str:
+    """The error as the agent gets it: without the columns excluded from a table, which
+    PostgreSQL suggests for a misspelt one and names in a `NATURAL JOIN`."""
+    if profile.column_rules:
+        if pgcode(exc) == PG_AMBIGUOUS_COLUMN_SQLSTATE:
+            return "A column name is ambiguous: qualify it, or join with ON"
+        if pgcode(exc) == PG_UNDEFINED_COLUMN_SQLSTATE:
+            diag = getattr(exc.__cause__, "diag", None)
+            return getattr(diag, "message_primary", None) or "No such column"
+    return str(exc)
 
 
 def _classify_db_error(exc: BaseException) -> OutcomeReason:

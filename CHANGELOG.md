@@ -25,8 +25,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 - More than 255 operator characters in a row are refused, also in a comment or string,
   such as a long `-----` line: PostgreSQL's scanner needs minutes for a very long run.
 - **A table or view can no longer be used as a type**, not even an allowed one:
-  `NULL::t`, `json_populate_record(NULL::t, …)`. Enums, domains, composite types and
-  extension types still can. `regclass`, `regtype`, `regrole` and the like are refused
+  `NULL::t`, `json_populate_record(NULL::t, …)`, nor a type that contains one. Other
+  enums, domains, composite types and extension types still can. `regclass`, `regtype`, `regrole` and the like are refused
   too, except `regconfig` and `regdictionary`. The reason is the first entry under
   "Fixed".
 
@@ -45,8 +45,11 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 - `(x).name` with a denied name stays refused, even for a real column: `x` may be a
   column with text chosen by the query, and the function would get it. Where `x` is
   a table or subquery, write `x.name`.
-- An unexpected error in the parser, or in the driver while it reads the result, now
-  leaves an audit row and an ERROR log entry before it is raised.
+- **PostgreSQL's error text could name a column excluded with `fields` / `exclude`**:
+  in the hint for a misspelt column, and for a `NATURAL JOIN`. The agent no longer
+  gets those names; the audit row does.
+- An unexpected error in the parser or the driver, such as for a JSON number of 5,000
+  digits, now leaves an audit row and an ERROR log entry before it is raised.
 - A query containing NUL or a lone UTF-16 surrogate now leaves an audit row.
 
 ## 0.2.0b1 - 2026-12-29

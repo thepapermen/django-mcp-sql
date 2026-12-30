@@ -7,6 +7,7 @@ import pytest
 from django.db import connection
 from mcp_sql.executor import run_query
 from mcp_sql.models import MCPQueryLog
+from mcp_sql.parser import NAME_LOOKUP_TYPES
 from mcp_sql.schemas import OutcomeReason
 from mcp_sql.tests.factories import UserFactory
 from mcp_sql.tests.test_executor import _DEFAULT_PROFILE
@@ -27,6 +28,18 @@ def run(db, readonly_alias):
             CREATE TYPE mood AS ENUM ('sad', 'ok');
             CREATE DOMAIN positive AS int CHECK (value > 0);
             CREATE TYPE "Pair" AS (a int, b text);
+            CREATE TYPE holder AS (h hidden);
+            CREATE TYPE hidden_range AS RANGE (subtype = hidden);
+            CREATE DOMAIN lookup AS regclass;
+            CREATE TABLE lower (zz_secret text);
+            CREATE SCHEMA closed;
+            CREATE TABLE closed.t (zz_secret text);
+            CREATE TYPE "One" AS (_norm text);
+            CREATE SCHEMA app;
+            CREATE TABLE app.point (zz_secret text);
+            CREATE TABLE "a""b" (zz_secret text);
+            CREATE FUNCTION to_region(text) RETURNS text LANGUAGE sql AS 'SELECT $1';
+            CREATE FUNCTION _norm(text) RETURNS text LANGUAGE sql AS 'SELECT $1';
             """
         )
         cur.execute(
@@ -46,16 +59,14 @@ def run(db, readonly_alias):
     [
         (CATALOG, "<table>::regclass"),
         (CATALOG, "'{<table>}'::regclass[]"),
-        (CATALOG, "'{<table>}'::_regclass"),
         (CATALOG, "CAST(<table> AS pg_catalog.regclass)"),
         (CATALOG, "regtype '<type>'"),
-        (CATALOG, "10::regrole"),
         (CATALOG, "'{=r/10}'::aclitem[]"),
-        (FUNCTION, "regclass(<table>::oid)"),
         (FUNCTION, "('<table>'::text).regclass"),
+        (FUNCTION, "('{<table>}'::text)._regclass"),
+        (FUNCTION, "pg_catalog._regclass('{<table>}')"),
         (FUNCTION, "regclassin('<table>')"),
         (FUNCTION, "regclassout(<table>::oid)"),
-        (FUNCTION, "to_regclass('hidden')"),
         (FUNCTION, "format_type(<type>::oid, NULL)"),
         (FUNCTION, "oidvectortypes('<type>')"),
         (FUNCTION, "col_description(<table>::oid, 1)"),
@@ -73,6 +84,17 @@ def run(db, readonly_alias):
         (CONSTRUCT, "(NULL::hidden[])[1]"),
         (CONSTRUCT, "(NULL::_hidden)[1]"),
         (CONSTRUCT, "(NULL::hidden).zz_secret"),
+        (CONSTRUCT, "NULL::holder"),
+        (CONSTRUCT, "NULL::app.point"),
+        (CONSTRUCT, "NULL::hidden_range"),
+        (CONSTRUCT, "NULL::hidden_multirange"),
+        (CONSTRUCT, "<table>::lookup"),
+        (CONSTRUCT, "hidden_domain('(,)')"),
+        (CONSTRUCT, 'NULL::"a""b"'),
+        # A cast, written as a call.
+        (CONSTRUCT, "(_hidden('{\"(,)\"}'))[1]"),
+        (CONSTRUCT, "(public._hidden('{\"(,)\"}'))[1]"),
+        (CONSTRUCT, "(('{\"(,)\"}'::text)._hidden)[1]"),
         (CONSTRUCT, "json_populate_record(NULL::pg_catalog.pg_authid, '{}')"),
         # Also one it may read: it has columns that it may not.
         (CONSTRUCT, "json_populate_record(NULL::auth_permission, '{}')"),
@@ -81,17 +103,46 @@ def run(db, readonly_alias):
 def test_name_is_not_told(run, reason, value):
     result = run(f"SELECT CAST(to_jsonb({value}) AS text) AS v")
 
-    assert (result.rejection_reason, result.rows) == (reason, [])
+    assert (result.rejection_reason, result.rows) == (reason, []), result.error
     assert "zz_secret" not in result.error.replace(value, "")
     log = MCPQueryLog.objects.get()
     assert (log.decision, log.rejection_reason) == ("rejected", reason)
 
 
-def test_a_table_and_no_type_get_the_same_answer(run):
-    table, nothing = (run(f"SELECT NULL::{name} AS v") for name in ("hidden", "nosuch"))
+@pytest.mark.parametrize("name", sorted(NAME_LOOKUP_TYPES))
+def test_name_lookup_type_in_every_form(run, name):
+    for cast in ("NULL::{}", "NULL::{}[]", "NULL::_{}"):
+        result = run(f"SELECT {cast.format(name)} AS v")
+        assert result.rejection_reason == CATALOG
+    for call in ("{}", "_{}", "{}in", "{}out", "{}send", "to_{}"):
+        result = run(f"SELECT {call.format(name)}('1') AS v")
+        assert result.rejection_reason == FUNCTION
 
-    assert table.error.replace("hidden", "nosuch") == nothing.error
-    assert table.rejection_reason == nothing.rejection_reason
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "domain_in",
+        "enum_in",
+        "getpgusername",
+        "makeaclitem",
+        "multirange_in",
+        "obj_description",
+        "range_in",
+        "shobj_description",
+        "to_regtypemod",
+    ],
+)
+def test_function_is_denied(run, name):
+    assert run(f"SELECT {name}('1') AS v").rejection_reason == FUNCTION
+
+
+def test_a_table_and_no_type_get_the_same_answer(run):
+    names = ("hidden", "nosuch", "closed.t", "closed.nosuch", "nosuch.t")
+    results = [run(f"SELECT NULL::{name} AS v") for name in names]
+
+    answers = {(r.rejection_reason, r.error.partition('" ')[2]) for r in results}
+    assert len(answers) == 1
 
 
 @pytest.mark.parametrize(
@@ -104,6 +155,10 @@ def test_a_table_and_no_type_get_the_same_answer(run):
         ("'08:00:2b:01:02:03:04:05'::macaddr8::text", "08:00:2b:01:02:03:04:05"),
         ("'{a}'::_text", "['a']"),
         ("to_tsvector('english'::regconfig, 'cats')::text", "'cat':1"),
+        ("to_region('eu')", "eu"),
+        ("_norm('x')", "x"),
+        ("lower('X')", "x"),  # there is a table of that name
+        ("(ROW('x')::\"One\")._norm", "x"),
         ("ts_lexize('english_stem'::regdictionary, 'cats')", "['cat']"),
     ],
 )
@@ -114,7 +169,7 @@ def test_other_types_still_work(run, value, expected):
     assert result.rows == [[expected]]
 
 
-def test_the_catalog_is_asked_only_for_unknown_types(run):
+def test_the_catalog_is_asked_only_when_needed(run):
     def count(sql):
         with connection.execute_wrapper(spy):
             asked.clear()
@@ -127,7 +182,7 @@ def test_the_catalog_is_asked_only_for_unknown_types(run):
         asked.append(sql)
         return execute(sql, params, many, context)
 
-    assert count("SELECT '1'::int + '2'::numeric(9, 2) AS v, now()::date AS d") == 0
+    assert count("SELECT concat('a', 'b') AS v, now() AS n") == 0
     assert count("SELECT 'ok'::mood AS v") == 1
 
 
