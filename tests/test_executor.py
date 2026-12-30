@@ -122,6 +122,10 @@ class TestCapCell:
         assert "A" * 4096 in out
         assert len(out) <= 4096 + len("…[truncated]")
 
+    def test_cap_is_in_bytes_and_keeps_whole_characters(self):
+        assert _cap_cell("č" * 2048) == "č" * 2048
+        assert _cap_cell("a" + "č" * 2048) == "a" + "č" * 2047 + "…[truncated]"
+
 
 class TestHintConstants:
     """`schemas._STATEMENT_TIMEOUT_TEXT` is hardcoded so the closed enum /
@@ -177,6 +181,10 @@ class TestCapRows:
         rows, _total, trunc = _cap_rows([("A" * 1000,)])
         assert len(rows) == 1
         assert trunc is False
+
+    def test_bytes_are_counted_as_sent(self):
+        _rows, total, _trunc = _cap_rows([("áčž",)])
+        assert total == len('["áčž"]'.encode())
 
     def test_decimal_and_datetime_serialise_in_byte_count(self, settings):
         settings.MCP_SQL["LIMITS"]["BYTES_LIMIT"] = 10_000

@@ -74,6 +74,9 @@ class MCPQueryLog(models.Model):
     duration_ms = models.PositiveIntegerField(null=True, blank=True)
     row_count = models.PositiveIntegerField(null=True, blank=True)
     truncated = models.BooleanField(default=False)
+    # What the agent got, in bytes of UTF-8: the rows as JSON, or the error text of
+    # a query that ran and failed (it can quote values). NULL if nothing ran.
+    # `row_count` is NULL for both, so not NULL means success.
     result_bytes = models.PositiveIntegerField(null=True, blank=True)
     client_ip = models.GenericIPAddressField(null=True, blank=True)
     # The OAuth redirect_uri the presenting token was issued against — i.e.

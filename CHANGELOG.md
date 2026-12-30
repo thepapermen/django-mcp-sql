@@ -53,6 +53,31 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   `BAN_SELECT_STAR` off. The agent no longer gets those names, nor the login when the
   connection fails, nor the remote query of a foreign table, nor the SQL inside a
   function; the audit row does.
+- **A failed query could return any amount of data, uncounted.** PostgreSQL quotes the
+  value it cannot cast, so `string_agg(name, ',')::int` returned a whole column in the
+  error text, past `HARD_LIMIT` and `BYTES_LIMIT`, and left a copy in the audit row. Only
+  columns that the role may read. 0.2.0b1 and earlier are affected. Error texts are cut
+  to 1 KiB now, in both places, and their size is in `result_bytes`. Old rows are not
+  changed; to look for such queries, in the Django shell:
+
+  ```python
+  from django.db.models import Count
+  from django.db.models.functions import Length
+  from mcp_sql.models import MCPQueryLog
+
+  (
+      MCPQueryLog.objects.filter(rejection_reason="execution_error")
+      .annotate(size=Length("error"))
+      .filter(size__gt=2000)
+      .values("user_id")
+      .annotate(n=Count("id"))
+      .order_by("-n")
+  )
+  ```
+- `result_bytes` and `BYTES_LIMIT` counted a non-ASCII letter as 6 bytes or more. They
+  count UTF-8 now, as sent, so such results are cut a little later than before.
+- A cell of up to 4,096 characters but more than 4 KiB was marked `…[truncated]` with
+  nothing missing. Cells are cut at 4 KiB now.
 - An unexpected error in the parser or the driver, such as for a JSON number of 5,000
   digits, now leaves an audit row and an ERROR log entry before it is raised.
 - A query containing NUL or a lone UTF-16 surrogate now leaves an audit row.
