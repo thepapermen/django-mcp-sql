@@ -734,3 +734,38 @@ class TestDescribeTable:
         self, use, describe, model, table, columns
     ):
         assert set(describe(use(model), table)["columns"]) == columns
+
+
+class TestErrorTextHidesTheColumn:
+    """PostgreSQL suggests a column for a misspelt one, and names the common ones of
+    a `NATURAL JOIN`, whatever the role may read."""
+
+    @pytest.fixture(autouse=True)
+    def _closed(self, use, readonly_alias):
+        self.profile = use(EXCLUDE)
+        apply()
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            f'SELECT "Secret Valu" FROM {TABLE}',
+            f"SELECT 1 AS v FROM {TABLE} a(w, l) CROSS JOIN {TABLE} b(x, y)"
+            f" NATURAL JOIN {TABLE} c",
+            f"SELECT x.* FROM (SELECT * FROM {TABLE}) x"
+            " GROUP BY x.widget_ptr_id, x.label",
+        ],
+    )
+    def test_agent_does_not_see_it(self, settings, sql):
+        settings.MCP_SQL = {**settings.MCP_SQL, "BAN_SELECT_STAR": False}
+        result = run_query(user=UserFactory(), profile=self.profile, raw_sql=sql)
+
+        assert result.rejection_reason == OutcomeReason.EXECUTION_ERROR
+        assert "Secret Value" not in result.error
+        assert "Secret Value" in MCPQueryLog.objects.get().error
+
+    def test_other_errors_stay_as_they_are(self):
+        sql = f"SELECT label + 1 AS v FROM {TABLE}"
+        result = run_query(user=UserFactory(), profile=self.profile, raw_sql=sql)
+
+        assert "LINE 1:" in result.error
+        assert "HINT:" in result.error

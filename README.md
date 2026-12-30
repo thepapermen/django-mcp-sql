@@ -443,7 +443,8 @@ The `allauth` extra (`django-mcp-sql[allauth]`) wires the TOTP gate to
 
 The standalone suite (`make test`, settings in `tests/settings.py`) runs in CI
 (`.github/workflows/ci.yml`) across every row above, plus pinned floor legs and
-the DRF 3.14 + Django 4.2 legacy leg, against PostgreSQL 14.
+the DRF 3.14 + Django 4.2 legacy leg, against PostgreSQL 14, and once against 18.
+PostgreSQL 19 is not in CI yet.
 
 ## Postgres role setup
 

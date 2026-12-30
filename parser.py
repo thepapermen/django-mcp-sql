@@ -38,6 +38,23 @@ except (ImportError, AttributeError):
     _allow_deep_messages = None
 _DEEP_PARSE = threading.Lock()
 
+# These turn an internal number into the name of any table, column type, role, ...
+# Not `regconfig` and `regdictionary`: full-text search uses them.
+NAME_LOOKUP_TYPES: frozenset[str] = frozenset(
+    {
+        "aclitem",
+        "regclass",
+        "regcollation",
+        "regdatabase",  # PostgreSQL 19
+        "regnamespace",
+        "regoper",
+        "regoperator",
+        "regproc",
+        "regprocedure",
+        "regrole",
+        "regtype",
+    }
+)
 DENIED_FUNCTIONS_EXACT: frozenset[str] = frozenset(
     {
         "copy",
@@ -85,6 +102,40 @@ DENIED_FUNCTIONS_EXACT: frozenset[str] = frozenset(
         "nextval",
         "setval",
         "currval",
+        # Names and comments of any table, column, type or role.
+        "acldefault",
+        "col_description",
+        "format_type",
+        "getpgusername",
+        "makeaclitem",
+        "obj_description",
+        "oidvectortypes",
+        "shobj_description",
+        # `regclass(x)` and `_regclass(x)` are casts; the others do the same.
+        *(t + end for t in NAME_LOOKUP_TYPES for end in ("", "in", "out", "send")),
+        *(start + t for t in NAME_LOOKUP_TYPES for start in ("_", "to_")),
+        "to_regtypemod",
+        # Take the number of any function; errors show its name, or its whole body.
+        "fmgr_c_validator",
+        "fmgr_internal_validator",
+        "fmgr_sql_validator",
+        "plperl_validator",
+        "plperlu_validator",
+        "plpgsql_validator",
+        "plpython3_validator",
+        # Take the number of any type.
+        "array_in",
+        "domain_in",
+        "enum_in",
+        "multirange_in",
+        "range_in",
+        "record_in",
+        # Name any table in their error message.
+        "brin_desummarize_range",
+        "brin_summarize_new_values",
+        "brin_summarize_range",
+        "gin_clean_pending_list",
+        "satisfies_hash_partition",
     }
 )
 DENIED_FUNCTIONS_PREFIX: tuple[str, ...] = (
@@ -186,6 +237,8 @@ _POSITION_FIELDS: frozenset[str] = frozenset(
 _WRAPPER = "SELECT * FROM ({}\n) AS mcp_sql_query LIMIT {}"
 
 Relation: TypeAlias = tuple[str, str]
+# The schema, if written, and the whole name, quoted.
+TypeRef: TypeAlias = tuple[str | None, str]
 # The columns that a FROM item surely has.
 Columns: TypeAlias = frozenset[str | None]
 
@@ -205,6 +258,10 @@ class ParsedQuery:
     # The statement as written, without its `;`.
     normalized_sql: str
     referenced_tables: set[str]
+    # Only the catalog can tell which of these are a table's; see `executor`.
+    types: list[TypeRef]
+    # `f(x)` and `(x).f` can be casts, if `f` is a type.
+    maybe_types: list[TypeRef]
 
 
 def parse_and_validate(
@@ -242,9 +299,15 @@ def parse_and_validate(
     referenced = _check_tables(walk, allowed_tables)
     calls = _calls_as_fields(walk)
     _check_functions(walk, calls)
+    types = _check_types(walk)
     if ban_select_star:
         _check_whole_rows(walk, calls)
-    return ParsedQuery(root, _statement_text(raw_sql, statements[0]), referenced)
+    text = _statement_text(raw_sql, statements[0])
+    maybe_types = [
+        *(_type_ref(c.funcname) for c in walk.of(pb.FuncCall) if len(c.args) == 1),
+        *((None, _quoted(name)) for row, name in calls if row == "(...)"),
+    ]
+    return ParsedQuery(root, text, referenced, types, maybe_types)
 
 
 def render_checked(parsed: ParsedQuery, limit: int) -> str:
@@ -479,6 +542,27 @@ def _check_tables(walk: _Walk, allowed_tables: Collection[str]) -> set[str]:
             )
         referenced.add(db_table)
     return referenced
+
+
+def _check_types(walk: _Walk) -> list[TypeRef]:
+    types = walk.of(pb.TypeName)
+    for used in types:
+        name = _names(used.names)[-1] or ""
+        if name.removeprefix("_") in NAME_LOOKUP_TYPES:  # `_text` is `text[]`
+            _reject(
+                OutcomeReason.SYSTEM_SCHEMA,
+                f"Type '{name}' looks up names in the catalog: not allowed",
+            )
+    return [_type_ref(used.names) for used in types]
+
+
+def _type_ref(parts: Iterable[Message]) -> TypeRef:
+    names = [name or "" for name in _names(parts)]
+    return names[-2] if names[1:] else None, ".".join(map(_quoted, names))
+
+
+def _quoted(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
 
 
 def _check_functions(walk: _Walk, calls: list[tuple[str, str]]) -> None:

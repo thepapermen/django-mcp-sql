@@ -244,6 +244,38 @@ PostgreSQL's reading of the query, not on another project's.
   missed ones (a column behind `(r).*`, with `BAN_SELECT_STAR` off, and `column1` of
   a bare `VALUES`) each let a query run `current_setting`. `x.name` can only pass a whole row: write that where
   `x` is a table or subquery. For a composite column there is no other form.
+- **Names are protected too, not only rows.** PostgreSQL shows its catalog to every
+  role through types and functions, whatever its grants say, so the gate refuses:
+  - types and functions that turn an internal number into a name or a comment
+    (`regclass`, `regrole`, `aclitem`, `to_regclass()`, `col_description()`, ...):
+    counting numbers listed every table, view and role. `regconfig` and
+    `regdictionary` stay, for full-text search;
+  - a table or view used as a type, also an allowed one:
+    `json_populate_record(NULL::t, '{}')` gives all its columns, hidden ones too.
+    So does a type that contains one: an array, domain, composite type or range.
+
+  Only the catalog knows what a type is, so the executor asks it before the query
+  runs, in the same transaction. It also asks about each `f(x)` and `(x).f`: they can
+  be casts if `f` is a type, and every table `t` has the array type `_t`. So a
+  function or field of your own called `_t`, next to a table `t`, is refused: with
+  some arguments PostgreSQL takes it for the cast. Other enums,
+  domains, composite types and extension types pass. In a cast, a type that does not
+  exist gets the same answer as a table.
+
+  Not covered: a right guess of a name can still be confirmed, for example by
+  `_t('{}')` or `f(1)` in a schema the role cannot use; the names of
+  text-search configurations and dictionaries, with their schema; the fields of a
+  composite type whose name is guessed; an allowed table with a `regclass` or similar
+  column, whose type a query can borrow; functions of extensions, or your own, that
+  look up names.
+- **PostgreSQL's error text can tell names too.** The agent gets it without `CONTEXT`
+  and `QUERY`, which show the remote query of a foreign table and the SQL inside a
+  function, and a failed connection without host and login. For a profile with
+  `fields` / `exclude`, three errors come without the names of columns: a misspelt
+  column (only the hint is dropped), an ambiguous one, and one missing from
+  `GROUP BY`. The audit row keeps the full text. Not covered: the type of an excluded
+  column, as in `operator does not exist: my_enum + integer`; the table or schema at
+  which a query inside a function of your own fails.
 - **An unqualified table counts as the one in `public`.** With a `db_table` in
   another schema (`analytics"."widget`), queries must name the schema. With tables
   found through a `search_path`, only the unqualified name is accepted. The gate does
@@ -835,6 +867,11 @@ The load-bearing invariants and footguns, grouped by layer:
 - **An unexpected error in the parser is audited, logged and raised.** `run_query`
   records it as `parse_error` with `Unexpected error: …`, logs the traceback at
   ERROR, and raises it: a bug must neither run the query nor pass unnoticed.
+- **So is any other error of the driver**, as `execution_error`. psycopg raises
+  `ValueError`, not a `DatabaseError`, for a value that Python cannot hold, such as a
+  JSON number of 5,000 digits.
+- **The audit row stores NUL as `␀` and a lone UTF-16 surrogate as `U+FFFD`**, in
+  every text field: PostgreSQL refuses both, and the row would be lost.
 - **Row cap is most-restrictive-wins across three sources.** `run_query`'s
   effective row cap is `min(tool_kwarg, sql_LIMIT_N, HARD_LIMIT)`, falling
   back to `DEFAULT_LIMIT` when neither tool kwarg nor SQL LIMIT is set.

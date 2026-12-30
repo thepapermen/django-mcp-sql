@@ -77,6 +77,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from mcp_sql import fencing
 from mcp_sql.models import MCPQueryLog
+from mcp_sql.models import storable_text
 from mcp_sql.schemas import OutcomeReason
 from mcp_sql.views.mcp_endpoint import _close_conns_after
 from pydantic_core import to_jsonable_python
@@ -108,10 +109,6 @@ _TOOL_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
 # a tool's arguments are agent-supplied, and the table is append-only.
 _AUDIT_ARGUMENTS_MAX_CHARS = 8192
 _TRUNCATION_MARK = "…[truncated]"
-
-# A lone UTF-16 surrogate survives JSON decoding (`"\ud800"` is valid JSON) but
-# not UTF-8 encoding: psycopg would refuse the audit insert.
-_LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
 
 # The standing posture every tool surface's `initialize` response opens with,
 # before the consumer's own INSTRUCTIONS — the same channel `/mcp/sql/` uses
@@ -223,7 +220,7 @@ def _audit_arguments(arguments: dict[str, Any]) -> str:
     `_record_call` then refuses the call, as for any failed insert.)"""
     jsonable = to_jsonable_python(arguments, fallback=str)
     text = json.dumps(jsonable, ensure_ascii=False, sort_keys=True)
-    text = _LONE_SURROGATE_RE.sub("\ufffd", text.replace("\x00", "␀"))
+    text = storable_text(text)
     if len(text) > _AUDIT_ARGUMENTS_MAX_CHARS:
         text = text[:_AUDIT_ARGUMENTS_MAX_CHARS] + _TRUNCATION_MARK
     return text

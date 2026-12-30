@@ -1,6 +1,17 @@
+import re
+
 from django.conf import settings
 from django.db import models
 from mcp_sql.schemas import AuthRejectionReason
+
+# A lone UTF-16 surrogate survives JSON decoding (`"\ud800"` is valid JSON) but
+# not UTF-8 encoding: psycopg would refuse the audit insert.
+_LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+
+
+def storable_text(text: str) -> str:
+    """`text` with what Postgres refuses replaced: NUL, and a lone surrogate."""
+    return _LONE_SURROGATE_RE.sub("\ufffd", text.replace("\x00", "␀"))
 
 
 class MCPQueryLog(models.Model):

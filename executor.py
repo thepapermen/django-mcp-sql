@@ -14,6 +14,7 @@ from typing import TypedDict
 from typing import Unpack
 
 from django.db import DatabaseError
+from django.db import OperationalError
 from django.db import connections
 from django.db import transaction
 from django.utils import timezone
@@ -28,6 +29,9 @@ from mcp_sql.grants import readable_columns
 from mcp_sql.grants import restricted_tables
 from mcp_sql.grants import tables_open_beyond
 from mcp_sql.models import MCPQueryLog
+from mcp_sql.models import storable_text
+from mcp_sql.parser import NAME_LOOKUP_TYPES
+from mcp_sql.parser import ParsedQuery
 from mcp_sql.parser import QueryRejectedError
 from mcp_sql.parser import extract_limit
 from mcp_sql.parser import parse_and_validate
@@ -49,6 +53,12 @@ logger = logging.getLogger(__name__)
 
 PG_QUERY_CANCELED_SQLSTATE = "57014"
 PG_INSUFFICIENT_PRIVILEGE_SQLSTATE = "42501"
+PG_UNDEFINED_COLUMN_SQLSTATE = "42703"
+# PostgreSQL names a column in these that may not be in the query.
+COLUMN_NAMING_ERRORS = {
+    "42702": "A column name is ambiguous: qualify it, or join with ON",
+    "42803": "A column must be in GROUP BY or in an aggregate function",
+}
 PER_CELL_BYTE_CAP = 4096
 TRUNCATION_MARK = "…[truncated]"
 
@@ -62,7 +72,7 @@ class ExecutorMisconfiguredError(RuntimeError):
     'misconfigured'`, `error=<misconfig reason>`."""
 
 
-def run_query(  # noqa: PLR0911, PLR0913, PLR0915 — linear audited pipeline by design
+def run_query(  # noqa: C901, PLR0911, PLR0913, PLR0915 — linear audited pipeline by design
     *,
     user: "AbstractBaseUser",
     profile: Profile,
@@ -224,9 +234,25 @@ def run_query(  # noqa: PLR0911, PLR0913, PLR0915 — linear audited pipeline by
         ):
             enter_readonly_session(cur, role=profile.role, session_context=session_ctx)
             verify_column_rights(cur, profile)
+            _refuse_table_types(cur, parsed)
             cur.execute(wrapped_sql)
             raw_rows = cur.fetchall()
             columns = [c.name for c in cur.description] if cur.description else []
+        capped_rows, result_bytes, truncated_by_bytes = _cap_rows(
+            raw_rows[:effective_limit]
+        )
+    except QueryRejectedError as exc:
+        return _reject(
+            exc,
+            user=user,
+            profile=profile,
+            token_id=token_id,
+            raw_sql=raw_sql,
+            normalized_sql=parsed.normalized_sql,
+            started_at=started_at,
+            client_ip=client_ip,
+            client_redirect=client_redirect,
+        )
     except GrantsReconcileError as exc:
         return _refuse_misconfigured(
             user=user,
@@ -245,8 +271,11 @@ def run_query(  # noqa: PLR0911, PLR0913, PLR0915 — linear audited pipeline by
                 "limits declared for this server's tables."
             ),
         )
-    except DatabaseError as exc:
+    # Not only `DatabaseError`: the driver raises others, for example for a value that
+    # Python cannot hold, such as a JSON number of 5,000 digits.
+    except Exception as exc:
         duration_ms = (perf_counter_ns() - t0) // 1_000_000
+        expected = isinstance(exc, DatabaseError)
         reason = _classify_db_error(exc)
         # The first line names what was denied: a table, or say a function.
         denied = str(exc).partition("\n")[0]
@@ -267,13 +296,16 @@ def run_query(  # noqa: PLR0911, PLR0913, PLR0915 — linear audited pipeline by
             duration_ms=duration_ms,
             client_ip=client_ip,
             client_redirect=client_redirect,
-            error=str(exc),
+            error=str(exc) if expected else f"Unexpected error: {exc!r}",
         )
+        if not expected:
+            logger.exception("MCP query failed unexpectedly")
+            raise
         return QueryResult(
             rejection_reason=reason,
             hint=HINTS["column_rights" if column_denied else reason],
             duration_ms=duration_ms,
-            error=str(exc),
+            error=_agent_error(exc, profile),
         )
     duration_ms = (perf_counter_ns() - t0) // 1_000_000
 
@@ -287,8 +319,6 @@ def run_query(  # noqa: PLR0911, PLR0913, PLR0915 — linear audited pipeline by
         bool(explicit_limits) and min_explicit_limit <= limits["HARD_LIMIT"]
     )
     truncated_by_count = (not user_constrained) and len(raw_rows) > effective_limit
-    kept_rows = raw_rows[:effective_limit]
-    capped_rows, result_bytes, truncated_by_bytes = _cap_rows(kept_rows)
     truncated = truncated_by_count or truncated_by_bytes
 
     _audit_safely(
@@ -409,6 +439,75 @@ def verify_column_rights(cur: "CursorWrapper", profile: Profile) -> None:
             "`mcp_sql_grants --apply`."
         )
         raise GrantsReconcileError(msg)
+
+
+def _refuse_table_types(cur: "CursorWrapper", parsed: ParsedQuery) -> None:
+    """Refuse a table or view used as a type: `json_populate_record(NULL::t, '{}')`
+    lists the columns of any table, whatever the role may read.
+
+    Follows arrays, domains, composite types and ranges. A type that does not exist
+    or is out of reach gets the same answer: it does not tell which tables exist."""
+    refs = dict.fromkeys(parsed.types, True)
+    for ref in parsed.maybe_types:
+        refs.setdefault(ref, False)
+    if not refs:
+        return
+    cur.execute(
+        """
+        WITH RECURSIVE named AS (
+            SELECT name, sure, CASE WHEN schema IS NULL OR EXISTS (
+                SELECT FROM pg_catalog.pg_namespace
+                WHERE nspname = schema::name
+                AND pg_catalog.has_schema_privilege(oid, 'USAGE')
+            ) THEN pg_catalog.to_regtype(name)::oid END AS id
+            FROM unnest(%s::text[], %s::text[], %s::bool[])
+                AS u (schema, name, sure)
+        ), used AS (
+            SELECT name, id FROM named
+            -- A call is never a cast to a table or composite type itself: `count(x)`,
+            -- with a table `count`.
+            WHERE sure OR NOT EXISTS (
+                SELECT FROM pg_catalog.pg_type WHERE oid = id AND typrelid <> 0
+            )
+            UNION
+            SELECT used.name, inner_id
+            FROM used
+            CROSS JOIN LATERAL (
+                SELECT unnest(ARRAY[typelem, typbasetype])
+                FROM pg_catalog.pg_type WHERE oid = used.id
+                UNION ALL
+                SELECT rngsubtype FROM pg_catalog.pg_range
+                WHERE used.id IN (rngtypid, rngmultitypid)
+                UNION ALL
+                SELECT atttypid
+                FROM pg_catalog.pg_attribute a
+                JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+                WHERE c.reltype = used.id AND c.relkind = 'c' AND NOT a.attisdropped
+            ) AS inside (inner_id)
+        )
+        SELECT named.name
+        FROM named
+        JOIN used USING (name)
+        LEFT JOIN pg_catalog.pg_type t ON t.oid = used.id
+        LEFT JOIN pg_catalog.pg_class c ON c.oid = t.typrelid
+        WHERE (sure AND named.id IS NULL)
+        OR c.relkind <> 'c'
+        OR (t.typname = ANY(%s) AND t.typnamespace = 'pg_catalog'::regnamespace)
+        LIMIT 1
+        """,
+        [
+            [schema for schema, _ in refs],
+            [name for _, name in refs],
+            list(refs.values()),
+            list(NAME_LOOKUP_TYPES),
+        ],
+    )
+    if row := cur.fetchone():
+        raise QueryRejectedError(
+            OutcomeReason.DISALLOWED_CONSTRUCT,
+            f"Type {row[0]} does not exist, or is or contains a table or view: "
+            "those cannot be used as a type",
+        )
 
 
 def _refuse_misconfigured(  # noqa: PLR0913
@@ -543,8 +642,12 @@ def _audit_safely(**fields: Unpack[AuditFields]) -> None:
     No retry: a `default`-DB outage usually lasts longer than any
     reasonable retry budget. The Sentry signal is the actionable channel.
     """
+    storable = {
+        name: storable_text(value) if isinstance(value, str) else value
+        for name, value in fields.items()
+    }
     try:
-        MCPQueryLog.objects.create(**fields)
+        MCPQueryLog.objects.create(**storable)
     except DatabaseError:
         # Pull out the reason so the log message stays grep-friendly even
         # if the full payload is dropped by the structured logging layer.
@@ -584,6 +687,28 @@ def pgcode(exc: BaseException) -> str | None:
         return code
     diag = getattr(getattr(exc, "__cause__", None), "diag", None)
     return getattr(diag, "sqlstate", None)
+
+
+def _agent_error(exc: BaseException, profile: Profile) -> str:
+    """The error as the agent gets it, without names that the query did not have: the
+    login, a foreign table, a column excluded from a table. The audit row has all."""
+    code, diag = pgcode(exc), getattr(exc.__cause__, "diag", None)
+    if code is None and isinstance(exc, OperationalError):
+        return "The database connection failed"
+    if profile.column_rules:
+        if code == PG_UNDEFINED_COLUMN_SQLSTATE:  # its hint suggests a column
+            return getattr(diag, "message_primary", None) or "No such column"
+        if code in COLUMN_NAMING_ERRORS:
+            return COLUMN_NAMING_ERRORS[code]
+    if diag and (diag.context or diag.internal_query):
+        # Both show SQL that is not the agent's; so does `LINE` with the second.
+        parts = {
+            "": diag.message_primary,
+            "DETAIL:  ": diag.message_detail,
+            "HINT:  ": diag.message_hint,
+        }
+        return "\n".join(label + text for label, text in parts.items() if text)
+    return str(exc)
 
 
 def _classify_db_error(exc: BaseException) -> OutcomeReason:
