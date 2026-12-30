@@ -52,8 +52,9 @@ across the Django 4.2/5.2/6.0 lines on their supported interpreters
   belong in the consumer's owning app, not here.
 - **Workflows**: pin every action to a full commit, with its version in a
   comment (`uses: owner/action@<sha> # v1.2.3`); CI's `zizmor` job fails
-  otherwise. Dependabot proposes the updates. Pre-commit hooks are pinned the
-  same way; update them with `pre-commit autoupdate --freeze`.
+  otherwise. Pre-commit hooks are pinned the same way (`# frozen: v1.2.3`), and
+  the build tools in `.github/build-tools` with hashes. Dependabot proposes the
+  updates.
 - **CHANGELOG**: add a line under `## Unreleased` in `CHANGELOG.md`.
 - **Dependencies**: floors/caps in `pyproject.toml` carry rationale
   comments — a cap bump needs the CI matrix green and a review of the

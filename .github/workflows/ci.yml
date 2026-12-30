@@ -243,11 +243,14 @@ jobs:
         with:
           python-version: "3.12"
       - name: Build sdist + wheel
+        # The same locked tools as release.yml, so a broken lock shows here.
         run: |
-          pip install build twine
-          python -m build
+          pip install --require-hashes -r .github/build-tools/requirements.txt
+          python -m build --no-isolation
       - name: Validate distribution metadata
-        run: twine check dist/*
+        run: |
+          pip install twine
+          twine check dist/*
 
   # Code-quality gate: runs every pre-commit hook across all files (the same
   # config contributors install locally via `pre-commit install` / `make
@@ -285,13 +288,25 @@ jobs:
           advanced-security: false
 
   # The one check to require on `main`: it passes only if every job above did.
-  # Add each new job to `needs`, or its failure will not block a merge.
+  # A job missing from `needs` fails it too.
   ci-passed:
     if: ${{ always() }}
     needs: [test, test-legacy-drf, test-min-versions, coverage, typecheck, build, lint, zizmor]
     runs-on: ubuntu-latest
-    permissions: {}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check that `needs` lists every job
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          missing=$(yq -o=json '.jobs | keys' .github/workflows/ci.yml |
+            jq -r --argjson needs "$NEEDS" '. - ($needs | keys) - ["ci-passed"] | join(", ")')
+          if [[ -n $missing ]]; then
+            echo "::error::Add to the needs of ci-passed: $missing"
+            exit 1
+          fi
       - name: Check that every job succeeded
         env:
           NEEDS: ${{ toJSON(needs) }}

@@ -1,0 +1,6 @@
+# Everything that runs while the sdist and wheel are built, for release.yml and
+# CI's `build` job. `requirements.txt` is made from this, with hashes, on the
+# Python those jobs use (3.12), from this directory:
+#   uvx --python 3.12 --from pip-tools pip-compile --generate-hashes --allow-unsafe --strip-extras requirements.in
+build
+setuptools>=77

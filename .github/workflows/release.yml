@@ -21,6 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      checks: read # `ci-passed` on the tagged commit
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -33,11 +34,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: .github/scripts/check-release.sh
+      # Whatever runs here can alter the files, and PyPI would still attest
+      # them. So: locked versions with hashes, and no isolated build
+      # environment, which would fetch the newest setuptools. `twine check`
+      # runs in the publish action, away from the build.
       - name: Build sdist + wheel
         run: |
-          pip install build twine
-          python -m build
-          twine check dist/*
+          pip install --require-hashes -r .github/build-tools/requirements.txt
+          python -m build --no-isolation
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
@@ -61,7 +65,8 @@ jobs:
 
   pypi:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Only a pushed tag: a manual run can be started on a tag too.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -80,7 +85,7 @@ jobs:
   # an auto-generated commit list; the built sdist + wheel are attached.
   github-release:
     needs: pypi
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
