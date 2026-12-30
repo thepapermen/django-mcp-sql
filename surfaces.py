@@ -186,13 +186,13 @@ def _consume_call_budget(ctx: SurfaceContext) -> bool:
     A fixed window per (surface, user), with `throttle`'s primitive:
     `cache.add` seeds the counter with the window as TTL, `cache.incr`
     counts atomically. Use a shared cache backend in production (with a
-    per-process one each worker counts on its own). Fail-open on ANY cache
-    error: a cache outage must not lock every user out of the surface, and
-    the backends raise their client library's own types (redis-py's
-    `ConnectionError` is a `RedisError`, not the built-in one), so a narrow
-    `except` would let an outage escape — failing the call before its audit
-    row is written and putting the cache's error text in front of the
-    agent. Logged at WARNING with the traceback.
+    per-process one each worker counts on its own). An outage of Redis does
+    not get here: authentication already failed on it (`throttle.is_ip_blocked`).
+    If the cache fails only now, the call is allowed on ANY error: it would
+    otherwise end before its audit row is written and put the cache's error
+    text in front of the agent. The `except` is broad because the backends
+    raise their client library's own types (redis-py's `ConnectionError` is a
+    `RedisError`, not the built-in one). Logged at WARNING with the traceback.
     """
     limit = ctx.surface.call_limit
     if limit is None:

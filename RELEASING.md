@@ -89,21 +89,30 @@ pip install --index-url https://test.pypi.org/simple/ \
     --extra-index-url https://pypi.org/simple/ django-mcp-sql==<version>
 python -c "import mcp_sql; print(mcp_sql.__version__)"
 
-# 2. Real release — push an ANNOTATED tag. The tag message becomes the
-#    GitHub Release body (`--notes-from-tag`), so write the release notes
-#    there. Tag a commit of `main` once its CI is green. The push starts the
+# 2. Real release — push an ANNOTATED tag. Its message becomes the text of
+#    the GitHub Release, so write the release notes in a file first (Markdown).
+#    Tag a commit of `main` once its CI is green. The push starts the
 #    release; the upload waits until a reviewer of the `pypi` environment
 #    approves it. On success, the `github-release` job runs (alpha/beta/rc
 #    tags are flagged "Pre-release").
-git tag -a v<version> -m "<release notes — becomes the GitHub Release body>"
+git tag -a v<version> --cleanup=whitespace -F notes.md origin/main
 git push origin v<version>
 ```
 
-A lightweight tag (`git tag v<version>`) has no message, so
-`--notes-from-tag` would fail — always use `git tag -a` (the workflow refuses
-a lightweight one before it publishes anything). The Release is
-created only after PyPI publish succeeds; to retry just the Release without
-re-publishing, run `gh release create v<version> --notes-from-tag --verify-tag dist/*`.
+About the notes:
+
+- Write each paragraph and list item on one line. GitHub shows every line break
+  of a Release as one.
+- `--cleanup=whitespace` keeps headings: git otherwise drops lines that start
+  with `#`.
+- The page of the workflow run shows them before the upload is approved. If they
+  are wrong, do not approve: cancel the run, delete the tag and push it again.
+- The workflow refuses a lightweight tag (`git tag v<version>`) and an empty
+  message before it publishes anything.
+
+The Release is created only after PyPI publish succeeds. To retry just the
+Release, re-run the failed `github-release` job. To correct its text later:
+`gh release edit v<version> --notes-file notes.md`.
 
 The example project is never uploaded: `python -m build` runs at the repo
 root and builds only the root package, and the example additionally carries

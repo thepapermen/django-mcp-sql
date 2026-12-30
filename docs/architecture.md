@@ -724,8 +724,10 @@ can skip the checks below:
 - `CALL_LIMIT` (optional): a fixed-window budget per (surface, user) in the
   Django cache (`cache.add` + `cache.incr`, like `throttle`); once spent the
   row is `rejected` / `call_limit`, the tool does not run, and the agent gets
-  a `ToolError` saying so. Fail-open on any cache error (WARNING with the
-  traceback; a backend raises its client library's own exception types).
+  a `ToolError` saying so. With Redis down no call gets this far:
+  authentication fails first (see "Throttling & proxy trust"). If the cache
+  fails only at this counter, the call is allowed, with a WARNING and the
+  traceback.
   Needs a shared cache backend in production, like the IP block.
 - A `ToolError` the tool raises reaches the agent; any other exception is
   logged (`logger.exception`) and answered with a generic message, so server

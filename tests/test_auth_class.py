@@ -463,9 +463,9 @@ class TestAnonymousProbeCounter:
     def test_counter_failure_does_not_break_auth_flow(
         self, mcp_mfa_on, monkeypatch, caplog
     ):
-        """If Redis is down, `throttle.record_attempt` swallows the error
-        at WARNING (sub-Sentry) and the request still returns None — no
-        500, no cascading failure into the auth path."""
+        """`throttle.record_attempt` logs the built-in `ConnectionError` at
+        WARNING and the request still returns None. A Redis client raises
+        types of its own, which are not caught: see `throttle.is_ip_blocked`."""
         import logging
 
         from django.core.cache import cache
@@ -590,9 +590,9 @@ class TestBadTokenIpBlock:
         assert cache.get("mcp_sql:bad_token:ip:203.0.113.99") == 10
 
     def test_block_check_failure_fails_open(self, mcp_mfa_on, monkeypatch):
-        """If Redis is down during the block lookup, the check returns
-        False (fail-open) — a Redis blip cannot accidentally lock
-        everyone out. The downstream DOT validation still runs."""
+        """The built-in `ConnectionError` during the block lookup counts as
+        "not blocked", and the DOT validation still runs. A Redis client raises
+        types of its own, so with Redis down the request fails instead."""
         from django.core.cache import cache
 
         def boom(*args, **kwargs):
