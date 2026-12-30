@@ -35,8 +35,8 @@ class AuthRejectionReason(StrEnum):
     `AXES_COOLOFF_TIME=1h`, `AXES_CACHE='default'`). This table records
     **resolved-user access-ending events** — every row names a real user
     and is one of: a per-request gate denial (revoked perm, removed MFA,
-    dead session, rogue-Application token, scope drift) or a logout-driven
-    token revocation (`SESSION_LOGOUT`). Both answer "when/why did this
+    dead session, rogue-Application token, scope drift) or a token
+    revocation on logout or password change. Both answer "when/why did this
     user lose MCP access?"; both are keyed to a real user, so anonymous
     probing stays out of the enum and the table.
     """
@@ -60,6 +60,8 @@ class AuthRejectionReason(StrEnum):
     # carries a complete access-ending timeline — see
     # `signals.revoke_mcp_tokens_on_logout`.
     SESSION_LOGOUT = "session_logout"
+    # Not a denial either: the user's password changed.
+    PASSWORD_CHANGED = "password_changed"  # noqa: S105 — a reason
 
 
 class OutcomeReason(StrEnum):

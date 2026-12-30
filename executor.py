@@ -28,7 +28,9 @@ from mcp_sql.grants import declared_tables
 from mcp_sql.grants import readable_columns
 from mcp_sql.grants import restricted_tables
 from mcp_sql.grants import tables_open_beyond
+from mcp_sql.models import AuditedClient
 from mcp_sql.models import MCPQueryLog
+from mcp_sql.models import storable_ip
 from mcp_sql.models import storable_text
 from mcp_sql.parser import NAME_LOOKUP_TYPES
 from mcp_sql.parser import ParsedQuery
@@ -83,7 +85,7 @@ def run_query(  # noqa: C901, PLR0911, PLR0913, PLR0915 — linear audited pipel
     limit: int | None = None,
     token_id: str = "",
     client_ip: str | None = None,
-    client_redirect: str = "",
+    client: AuditedClient | None = None,
 ) -> QueryResult:
     """Validate, execute, and audit a single read-only SQL query.
 
@@ -91,8 +93,7 @@ def run_query(  # noqa: C901, PLR0911, PLR0913, PLR0915 — linear audited pipel
     bound access tier (its `ALLOWED_MODELS` become the table whitelist, its
     `role` is entered via `SET LOCAL ROLE`, its optional `SESSION_CONTEXT`
     hook sets per-row GUCs, and its name is recorded on the audit row).
-    `token_id`, `client_ip`, and `client_redirect` (the OAuth redirect_uri the
-    token was issued against, recorded for cloud-provider attribution) are
+    `token_id`, `client_ip`, and `client` (whom the token was issued to) are
     optional. `limit` is clamped to `[DEFAULT_LIMIT, HARD_LIMIT]` from
     `MCP_SQL["LIMITS"]`.
     """
@@ -107,7 +108,7 @@ def run_query(  # noqa: C901, PLR0911, PLR0913, PLR0915 — linear audited pipel
             raw_sql=raw_sql,
             started_at=started_at,
             client_ip=client_ip,
-            client_redirect=client_redirect,
+            client=client,
             error=msg,
         )
         raise ExecutorMisconfiguredError(msg)
@@ -131,7 +132,7 @@ def run_query(  # noqa: C901, PLR0911, PLR0913, PLR0915 — linear audited pipel
             raw_sql=raw_sql,
             started_at=started_at,
             client_ip=client_ip,
-            client_redirect=client_redirect,
+            client=client,
         )
 
     # Effective row cap = min(kwarg, SQL LIMIT, HARD_LIMIT), defaulting
@@ -159,7 +160,7 @@ def run_query(  # noqa: C901, PLR0911, PLR0913, PLR0915 — linear audited pipel
             truncated=False,
             result_bytes=0,
             client_ip=client_ip,
-            client_redirect=client_redirect,
+            client=client,
         )
         return QueryResult(row_count=0, duration_ms=0)
     try:
@@ -174,7 +175,7 @@ def run_query(  # noqa: C901, PLR0911, PLR0913, PLR0915 — linear audited pipel
             normalized_sql=parsed.normalized_sql,
             started_at=started_at,
             client_ip=client_ip,
-            client_redirect=client_redirect,
+            client=client,
         )
 
     # Defense-in-depth alias assertion: the router pins audit writes back to
@@ -192,7 +193,7 @@ def run_query(  # noqa: C901, PLR0911, PLR0913, PLR0915 — linear audited pipel
             raw_sql=raw_sql,
             started_at=started_at,
             client_ip=client_ip,
-            client_redirect=client_redirect,
+            client=client,
             error=msg,
         )
         raise ExecutorMisconfiguredError(msg)
@@ -225,7 +226,7 @@ def run_query(  # noqa: C901, PLR0911, PLR0913, PLR0915 — linear audited pipel
             wrapped_sql=wrapped_sql,
             started_at=started_at,
             client_ip=client_ip,
-            client_redirect=client_redirect,
+            client=client,
             error=error,
             agent_error=error,
         )
@@ -254,7 +255,7 @@ def run_query(  # noqa: C901, PLR0911, PLR0913, PLR0915 — linear audited pipel
             normalized_sql=parsed.normalized_sql,
             started_at=started_at,
             client_ip=client_ip,
-            client_redirect=client_redirect,
+            client=client,
         )
     except GrantsReconcileError as exc:
         return _refuse_misconfigured(
@@ -266,7 +267,7 @@ def run_query(  # noqa: C901, PLR0911, PLR0913, PLR0915 — linear audited pipel
             wrapped_sql=wrapped_sql,
             started_at=started_at,
             client_ip=client_ip,
-            client_redirect=client_redirect,
+            client=client,
             error=str(exc),
             # The detail may name a hidden field: not for the agent.
             agent_error=(
@@ -301,7 +302,7 @@ def run_query(  # noqa: C901, PLR0911, PLR0913, PLR0915 — linear audited pipel
             # The text can quote values, so it counts as returned data.
             result_bytes=_utf8_len(agent_error),
             client_ip=client_ip,
-            client_redirect=client_redirect,
+            client=client,
             error=str(exc) if expected else f"Unexpected error: {exc!r}",
         )
         if not expected:
@@ -342,7 +343,7 @@ def run_query(  # noqa: C901, PLR0911, PLR0913, PLR0915 — linear audited pipel
         truncated=truncated,
         result_bytes=result_bytes,
         client_ip=client_ip,
-        client_redirect=client_redirect,
+        client=client,
     )
     return QueryResult(
         columns=columns,
@@ -364,7 +365,7 @@ def _reject(  # noqa: PLR0913
     normalized_sql: str = "",
     started_at: "datetime.datetime",
     client_ip: str | None,
-    client_redirect: str,
+    client: AuditedClient | None,
 ) -> QueryResult:
     """Audit + structure a query the parser refused. Any other error up to there is
     a bug or a settings mistake: logged and audited too, then raised."""
@@ -383,7 +384,7 @@ def _reject(  # noqa: PLR0913
         normalized_sql=normalized_sql,
         started_at=started_at,
         client_ip=client_ip,
-        client_redirect=client_redirect,
+        client=client,
         error=error,
     )
     if not isinstance(exc, QueryRejectedError):
@@ -402,7 +403,7 @@ def audit_tool_call(  # noqa: PLR0913
     tool: str,
     token_id: str = "",
     client_ip: str | None = None,
-    client_redirect: str = "",
+    client: AuditedClient | None = None,
     detail: str = "",
 ) -> None:
     """Write one `MCPQueryLog` row for a metadata tool call.
@@ -425,7 +426,7 @@ def audit_tool_call(  # noqa: PLR0913
         raw_sql=detail,
         started_at=timezone.now(),
         client_ip=client_ip,
-        client_redirect=client_redirect,
+        client=client,
     )
 
 
@@ -526,7 +527,7 @@ def _refuse_misconfigured(  # noqa: PLR0913
     wrapped_sql: str,
     started_at: "datetime.datetime",
     client_ip: str | None,
-    client_redirect: str,
+    client: AuditedClient | None,
     error: str,
     agent_error: str,
 ) -> QueryResult:
@@ -555,7 +556,7 @@ def _refuse_misconfigured(  # noqa: PLR0913
         wrapped_sql=wrapped_sql,
         started_at=started_at,
         client_ip=client_ip,
-        client_redirect=client_redirect,
+        client=client,
         error=error,
     )
     return QueryResult(
@@ -573,7 +574,7 @@ def _audit_misconfig(  # noqa: PLR0913
     raw_sql: str,
     started_at: "datetime.datetime",
     client_ip: str | None,
-    client_redirect: str,
+    client: AuditedClient | None,
     error: str,
 ) -> None:
     """Write a `decision='rejected'` audit row for an operator-error path.
@@ -594,7 +595,7 @@ def _audit_misconfig(  # noqa: PLR0913
         raw_sql=raw_sql,
         started_at=started_at,
         client_ip=client_ip,
-        client_redirect=client_redirect,
+        client=client,
         error=error,
     )
 
@@ -616,7 +617,7 @@ class AuditFields(TypedDict):
     raw_sql: str
     started_at: "datetime.datetime"
     client_ip: str | None
-    client_redirect: NotRequired[str]
+    client: NotRequired[AuditedClient | None]
     error: NotRequired[str]
     normalized_sql: NotRequired[str]
     wrapped_sql: NotRequired[str]
@@ -656,9 +657,15 @@ def _audit_safely(**fields: Unpack[AuditFields]) -> None:
     storable = {
         name: storable_text(value) if isinstance(value, str) else value
         for name, value in fields.items()
+        if name not in ("client", "client_ip")
     }
+    if client := fields.get("client"):
+        storable["application_name"] = client.name
+        storable["client_redirect"] = client.redirect
     try:
-        MCPQueryLog.objects.create(**storable)
+        MCPQueryLog.objects.create(
+            **storable, client_ip=storable_ip(fields.get("client_ip"))
+        )
     except DatabaseError:
         # Pull out the reason so the log message stays grep-friendly even
         # if the full payload is dropped by the structured logging layer.

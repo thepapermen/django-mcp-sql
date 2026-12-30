@@ -13,8 +13,14 @@ the package's standalone settings (stock `django.contrib.sessions.Session` has
 no `user` FK and does not qualify).
 """
 
+from typing import Any
+
 from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.contrib.auth.base_user import AbstractBaseUser
 from django.db import models
+
+User: Any = get_user_model()
 
 
 class Widget(models.Model):
@@ -99,3 +105,54 @@ class TestSession(models.Model):
 
     def __str__(self) -> str:
         return f"TestSession {self.session_key} for user #{self.user_id}"
+
+
+class Person(AbstractBaseUser):
+    """People with passwords who are not users of this site: their keys mean nothing
+    in the user table."""
+
+    email = models.EmailField()
+
+    USERNAME_FIELD = "email"
+
+    class Meta:
+        app_label = "mcp_sql_testapp"
+
+    def __str__(self) -> str:
+        return self.email
+
+
+class UserProxy(User):
+    class Meta:
+        app_label = "mcp_sql_testapp"
+        proxy = True
+
+    def __str__(self) -> str:
+        return f"Proxy of {super().__str__()}"
+
+
+class Employee(User):
+    """A user with a table and a key of its own: `pk` is not the user's key."""
+
+    number = models.IntegerField(primary_key=True)
+
+    class Meta:
+        app_label = "mcp_sql_testapp"
+
+    def __str__(self) -> str:
+        return f"Employee {self.number}"
+
+
+class SSOUser(AbstractBaseUser):
+    """A user model without a password column."""
+
+    password = None  # type: ignore[assignment]
+    email = models.EmailField(unique=True)
+
+    USERNAME_FIELD = "email"
+
+    class Meta:
+        app_label = "mcp_sql_testapp"
+
+    def __str__(self) -> str:
+        return self.email

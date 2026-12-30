@@ -43,9 +43,11 @@ from mcp_sql import throttle
 from mcp_sql.conf import ResolutionOutcome
 from mcp_sql.conf import mcp_sql_config
 from mcp_sql.conf import mcp_sql_settings
-from mcp_sql.consts import is_mcp_application_name
+from mcp_sql.consts import is_mcp_application
 from mcp_sql.decorators import normalize_content_length
+from mcp_sql.models import AuditedClient
 from mcp_sql.models import MCPAuthRejectionLog
+from mcp_sql.models import storable_ip
 from mcp_sql.schemas import AuthRejectionReason
 from oauth2_provider.contrib.rest_framework import OAuth2Authentication
 from rest_framework import exceptions
@@ -241,7 +243,7 @@ class MCPOAuth2Authentication(OAuth2Authentication):
         # DOT enforces a non-nullable FK to `Application` on every token,
         # so `token.application` is always present here. The check below
         # only validates the *identity* of that Application.
-        if not is_mcp_application_name(token.application.name):
+        if not is_mcp_application(token.application):
             msg = "Token was not issued by an mcp-sql Application."
             self._audit_rejection(
                 request,
@@ -443,6 +445,7 @@ class MCPOAuth2Authentication(OAuth2Authentication):
         `transaction.atomic()` block that the `AuthenticationFailed`
         leaves: the audit write would roll back with it.
         """
+        client = AuditedClient.of(token.application)
         try:
             # `user` is the package-agnostic `AbstractBaseUser`; django-stubs
             # resolves this FK to the project's concrete `AUTH_USER_MODEL` and
@@ -452,11 +455,11 @@ class MCPOAuth2Authentication(OAuth2Authentication):
             MCPAuthRejectionLog.objects.create(
                 user=user,  # type: ignore[misc]
                 token_pk=str(token.pk),
-                application_name=token.application.name,
-                client_redirect=token.application.redirect_uris or "",
+                application_name=client.name,
+                client_redirect=client.redirect,
                 reason=reason,
                 error=error,
-                client_ip=request.META.get("REMOTE_ADDR"),
+                client_ip=storable_ip(request.META.get("REMOTE_ADDR")),
                 started_at=timezone.now(),
             )
         except DatabaseError:

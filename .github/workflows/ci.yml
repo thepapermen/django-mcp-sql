@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       # Ragged Django × Python matrix (each leg resolves the NEWEST in-range
-      # DRF/DOT/allauth for its Django line, so the 6.0 legs pull DRF 3.17).
+      # DRF/DOT/allauth for its Django line).
       # The columns are ragged because the interpreters differ per Django:
       # 6.0 dropped Python 3.11, and 4.2 never supported 3.13.
       matrix:
@@ -36,10 +36,15 @@ jobs:
           - { python-version: "3.13", django: "5.2" }
           - { python-version: "3.12", django: "6.0" }
           - { python-version: "3.13", django: "6.0" }
+          - { python-version: "3.14", django: "5.2" }
+          - { python-version: "3.12", django: "6.1", postgres: "15" }
+          - { python-version: "3.14", django: "6.1", postgres: "15" }
+          - { python-version: "3.15", django: "6.1", postgres: "15" }
     services:
       postgres:
-        # The documented PostgreSQL floor (README "Compatibility").
-        image: postgres:14
+        # The documented PostgreSQL floor (README "Compatibility"): 14, and for
+        # Django 6.1 its own, 15.
+        image: postgres:${{ matrix.postgres || '14' }}
         env:
           POSTGRES_PASSWORD: postgres
         ports:
@@ -75,6 +80,43 @@ jobs:
         # tests/settings.py defaults match the service container
         # (127.0.0.1:5432, postgres/postgres); `--pyargs` collects via the
         # installed package name, independent of the checkout layout.
+        run: pytest --pyargs mcp_sql.tests --create-db --nomigrations
+
+  # The next Django, to see a break before its release. It never fails the run: the
+  # break may be Django's own. It is installed last and by force, since our cap does
+  # not allow the version it says it is. Once 6.2 has an alpha (planned for 19 January
+  # 2027), use one line instead: `pip install --pre -e '.[allauth,test]' "Django>=6.2a1"`.
+  test-django-dev:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Bootstrap the MCP read-only role
+        run: >-
+          PGPASSWORD=postgres psql -h 127.0.0.1 -U postgres -d postgres
+          -v ON_ERROR_STOP=1 -v app_role=postgres -f sql/role_setup.sql
+      - name: Install package + test deps
+        run: |
+          pip install -e '.[allauth,test]'
+          pip install "Django @ https://github.com/django/django/archive/main.tar.gz"
+      - name: Run the test suite
         run: pytest --pyargs mcp_sql.tests --create-db --nomigrations
 
   # Drop-in leg: an existing Django 4.2 app may pin an older DRF than this
@@ -291,7 +333,7 @@ jobs:
   # A job missing from `needs` fails it too.
   ci-passed:
     if: ${{ always() }}
-    needs: [test, test-legacy-drf, test-min-versions, coverage, typecheck, build, lint, zizmor]
+    needs: [test, test-django-dev, test-legacy-drf, test-min-versions, coverage, typecheck, build, lint, zizmor]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

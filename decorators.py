@@ -1,4 +1,4 @@
-"""Request-body size cap for the package's OAuth endpoints.
+"""Request-body size cap and malformed-request check for the package's OAuth endpoints.
 
 The MCP transport endpoint (`/mcp/sql/`) is capped separately, and higher,
 in `auth.MCPOAuth2Authentication` — its body carries the agent's SQL query,
@@ -16,11 +16,16 @@ larger body through. A request can only get N bytes read by declaring >= N,
 which this rejects — declaring less just truncates the sender's own payload.
 """
 
+import base64
+import binascii
 import functools
 from typing import TYPE_CHECKING
+from typing import Any
+from urllib.parse import urlsplit
 
 from django.http import HttpRequest
 from django.http import HttpResponse
+from oauthlib.common import INVALID_HEX_PATTERN
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -77,3 +82,50 @@ def cap_request_body(
         return wrapper
 
     return decorator
+
+
+def _is_malformed(request: HttpRequest) -> bool:
+    query = request.META.get("QUERY_STRING", "")
+    try:
+        params = [*request.GET.lists(), *request.POST.lists()]
+        text = "".join(part for name, values in params for part in (name, *values))
+        text.encode()
+        for name, values in params:
+            if name == "resource":
+                list(map(urlsplit, " ".join(values).split()))
+    except (LookupError, ValueError):
+        # A `charset` that is not for text (`base64`), or that made a surrogate, or
+        # a `resource` like `http://[x`.
+        return True
+    if "\x00" in text or INVALID_HEX_PATTERN.search(query):  # such as `%zz`
+        return True
+    scheme, _, credentials = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "basic":
+        return False
+    if not credentials.isascii():
+        return True
+    try:
+        decoded = base64.b64decode(credentials)
+    except binascii.Error:
+        return False  # DOT refuses it as well
+    return b"\x00" in decoded or b"%00" in decoded  # DOT unquotes it once more
+
+
+def refuse_malformed(
+    view: "Callable[..., Any]",
+) -> "Callable[..., Any]":
+    """Answer 400 to parameters or Basic credentials that no client sends, and that
+    DOT's views fail on with a 500, most of them for callers who are not signed in:
+    a NUL character (PostgreSQL cannot store or look one up), a bad `%` escape in the
+    query, text that is not Unicode, a `resource` that cannot be parsed.
+    """
+
+    @functools.wraps(view)
+    def wrapper(request, *args, **kwargs):
+        if _is_malformed(request):
+            return HttpResponse(
+                "Malformed request.", status=400, content_type="text/plain"
+            )
+        return view(request, *args, **kwargs)
+
+    return wrapper

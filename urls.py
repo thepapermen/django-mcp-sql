@@ -24,6 +24,7 @@ from django.urls import URLPattern
 from django.urls import path
 from mcp_sql.conf import mcp_sql_settings
 from mcp_sql.decorators import cap_request_body
+from mcp_sql.decorators import refuse_malformed
 from mcp_sql.views.discovery import authorization_server_metadata
 from mcp_sql.views.discovery import protected_resource_metadata
 from mcp_sql.views.discovery import surface_protected_resource_metadata
@@ -78,10 +79,14 @@ urlpatterns = [
         cap_request_body()(MCPAuthorizationView.as_view()),
         name="authorize",
     ),
-    path("o/token/", cap_request_body()(MCPTokenView.as_view()), name="token"),
+    path(
+        "o/token/",
+        cap_request_body()(refuse_malformed(MCPTokenView.as_view())),
+        name="token",
+    ),
     path(
         "o/revoke_token/",
-        cap_request_body()(oauth2_views.RevokeTokenView.as_view()),
+        cap_request_body()(refuse_malformed(oauth2_views.RevokeTokenView.as_view())),
         name="revoke-token",
     ),
     # RFC 7591 dynamic client registration. Required by Claude Code's MCP

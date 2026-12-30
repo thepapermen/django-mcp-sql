@@ -7,6 +7,7 @@ scope its user is entitled to. Refresh tokens are off unless
 (consent, token lifetime, audience-binding policy, prefix semantics)."""
 
 import hashlib
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime
@@ -15,13 +16,16 @@ from typing import Any
 from urllib.parse import unquote
 from urllib.parse import urlparse
 
+from django.contrib.auth import get_user_model
 from django.db import router
 from django.db import transaction
 from django.utils import timezone
 from mcp_sql.conf import mcp_sql_settings
 from mcp_sql.conf import refresh_tokens_enabled
+from mcp_sql.consts import is_mcp_application
 from mcp_sql.consts import is_mcp_application_name
 from mcp_sql.models import MCPRefreshTokenFamily
+from mcp_sql.models import user_key_if_passwords
 from oauth2_provider.models import Application
 from oauth2_provider.models import get_access_token_model
 from oauth2_provider.models import get_grant_model
@@ -29,6 +33,16 @@ from oauth2_provider.models import get_refresh_token_model
 from oauth2_provider.oauth2_validators import OAuth2Validator
 from oauthlib.oauth2.rfc6749.errors import AccessDeniedError
 from oauthlib.oauth2.rfc6749.errors import InvalidGrantError
+from oauthlib.oauth2.rfc6749.errors import InvalidRequestError
+
+TOKEN_ERROR_HEADERS = {
+    "Content-Type": "application/json",
+    "Cache-Control": "no-store",
+    "Pragma": "no-cache",
+}
+
+# base64url of a SHA-256, without padding (RFC 7636 §4.2).
+_S256_CHALLENGE_RE = re.compile(r"[A-Za-z0-9_-]{43}")
 
 
 class TokenSourceGoneError(InvalidGrantError):
@@ -38,11 +52,7 @@ class TokenSourceGoneError(InvalidGrantError):
 
     @property
     def headers(self):
-        return {
-            "Content-Type": "application/json",
-            "Cache-Control": "no-store",
-            "Pragma": "no-cache",
-        }
+        return TOKEN_ERROR_HEADERS
 
 
 @contextmanager
@@ -64,6 +74,27 @@ def _oldest_live_consent() -> datetime:
     )
 
 
+@contextmanager
+def _password_unchanged(user: Any, request: Any) -> Iterator[None]:
+    """Refuse a user whose password is no longer the one this request signed in with,
+    and make a change wait until the block's writes are committed.
+
+    The change deletes the codes it finds. Without this, a code saved a moment later
+    would survive it. Not covered: a consent during a logout.
+    """
+    key = user_key_if_passwords(user)
+    if key is None:
+        yield
+        return
+    users = get_user_model()._base_manager
+    using = router.db_for_write(users.model)
+    with transaction.atomic(using=using):
+        row = users.using(using).select_for_update(no_key=True).filter(pk=key)
+        if row.values_list("password", flat=True).first() != user.password:
+            raise AccessDeniedError(request=request)
+        yield
+
+
 def _live_families() -> Any:
     """Consent records within the cap, on the database they are written to
     (a replica could lag behind the exchange that wrote one)."""
@@ -78,7 +109,7 @@ def _lock_token_source(request: Any, using: str) -> datetime:
 
     Called first in the saving transaction. oauthlib validated the code or
     refresh token before that transaction, and a logout can delete it in
-    between (`signals._revoke_and_audit_on_logout` deletes codes and consent
+    between (`signals._delete_mcp_tokens` deletes codes and consent
     records before tokens). Such a request finds nothing to lock and is
     refused; one already holding the lock makes the logout wait, and so see
     and delete the new tokens too.
@@ -141,13 +172,14 @@ def _redirect_under_prefix(redirect_uri: str, prefix: str) -> bool:
       `chatgpt.com.evil.com` is rejected), and port must match with only a
       MISSING port normalised to the https default (an explicit `:443` equals
       an implicit one; an explicit `:0` stays distinct),
+    - no backslash, which browsers read as `/`, literal or encoded likewise,
     - no `..` path segment — literal or single/multi-level percent-encoded
       (`%2e%2e`, `%252e%252e`, ...) — above the prefix path,
     - path must start with the prefix path, anchored at a `/` segment boundary
       so a sibling like `.../oauthEVIL` cannot slip past a bare prefix (also
       enforced at config time by `validation._validate_cloud_redirect_uri`).
 
-    Mirrors the care in `views/registration.py::_is_loopback_redirect`.
+    The loopback counterpart is `consts.is_loopback_redirect`.
     """
     try:
         got = urlparse(redirect_uri)
@@ -182,6 +214,7 @@ def _redirect_under_prefix(redirect_uri: str, prefix: str) -> bool:
         and bool(got.hostname)
         and got.hostname == want.hostname  # exact host, never `endswith`
         and got_port == want_port  # exact port (:443 == implicit https)
+        and "\\" not in decoded_path
         and ".." not in decoded_path.split("/")  # no traversal (literal/encoded)
         and got.path.startswith(want_path)  # under the allowlisted path
     )
@@ -195,7 +228,7 @@ class MCPOAuth2Validator(OAuth2Validator):
 
         DOT's default looks up by `client_id` and binds the Application onto
         `request.client`. We let it do that, then verify the resulting
-        Application is a recognised mcp-sql shape via `is_mcp_application_name`:
+        Application is a recognised mcp-sql shape via `is_mcp_application`:
         the curated `mcp-sql` row, a dynamically-registered `mcp-sql-<token>`
         row, OR a settings-declared `mcp-sql-cloud.<name>` cloud client. An
         Application whose name matches none of these (e.g. some unrelated OAuth
@@ -207,7 +240,7 @@ class MCPOAuth2Validator(OAuth2Validator):
             getattr(request, "client", None)
             or Application.objects.filter(client_id=client_id).first()
         )
-        return app is not None and is_mcp_application_name(app.name)
+        return app is not None and is_mcp_application(app)
 
     def validate_redirect_uri(self, client_id, redirect_uri, request, *args, **kwargs):
         """Admit a "prefix" cloud client's per-instance callback.
@@ -223,12 +256,36 @@ class MCPOAuth2Validator(OAuth2Validator):
         Why cloud clients need this + the exact-vs-prefix rationale:
         `docs/oauth.md` → "Cloud clients".
         """
+        try:
+            urlparse(redirect_uri).port  # noqa: B018 — DOT ignores it on loopback
+        except ValueError:
+            return False
         cloud = mcp_sql_settings.cloud_clients().get(client_id)
         if cloud is not None and cloud.redirect_match == "prefix":
             return _redirect_under_prefix(redirect_uri, cloud.redirect_uri)
         return super().validate_redirect_uri(
             client_id, redirect_uri, request, *args, **kwargs
         )
+
+    def validate_response_type(
+        self, client_id, response_type, client, request, *args, **kwargs
+    ):
+        """Require an S256 code challenge, which is all that discovery advertises.
+
+        oauthlib also takes `plain`, and has no hook of its own to refuse it. It calls
+        this one before the consent page and again before it issues a code.
+        """
+        if not super().validate_response_type(
+            client_id, response_type, client, request, *args, **kwargs
+        ):
+            return False
+        if request.code_challenge_method != "S256" or not _S256_CHALLENGE_RE.fullmatch(
+            request.code_challenge or ""
+        ):
+            raise InvalidRequestError(
+                description="An S256 code_challenge is required.", request=request
+            )
+        return True
 
     def validate_scopes(self, client_id, scopes, client, request, *args, **kwargs):
         """Admit exactly ONE MCP scope: `mcp:sql`, or one tool surface's.
@@ -252,18 +309,19 @@ class MCPOAuth2Validator(OAuth2Validator):
             client_id, scopes, client, request, *args, **kwargs
         )
 
-    def validate_code_challenge_method(self, request, code_challenge_method):
-        """Accept only `S256`; reject `plain` (and any other method).
+    def validate_user(self, username, password, client, request, *args, **kwargs):
+        """No password sign-in, except for the consumer's own password clients.
 
-        oauthlib accepts both `S256` and `plain` at runtime by default. The
-        OAUTH2_PROVIDER comment in `settings/base.py` flags this as a known
-        gap — `plain` PKCE is equivalent to no PKCE if the verifier ever
-        leaks, which gives a weaker guarantee than `S256` for negligible
-        client-side cost. The RFC 8414 discovery doc advertises only
-        `S256`; this validator ensures the server actually enforces what
-        the discovery doc promises.
+        DOT checks the password before it refuses the grant, and answered a right
+        and a wrong one differently: anyone could test passwords.
         """
-        return code_challenge_method == "S256"
+        if is_mcp_application_name(client.name) or not self.validate_grant_type(
+            client.client_id, "password", client, request
+        ):
+            return False
+        return super().validate_user(
+            username, password, client, request, *args, **kwargs
+        )
 
     def save_authorization_code(self, client_id, code, request, *args, **kwargs):
         """Store the code only if its user is entitled to its scope.
@@ -286,9 +344,10 @@ class MCPOAuth2Validator(OAuth2Validator):
             user, request.scopes or []
         ):
             raise AccessDeniedError(request=request)
-        return super().save_authorization_code(
-            client_id, code, request, *args, **kwargs
-        )
+        with _password_unchanged(user, request):
+            return super().save_authorization_code(
+                client_id, code, request, *args, **kwargs
+            )
 
     # DOT reads the code again in each of these, assuming it is still there
     # after `validate_code`: a logout in between would be a 500.
@@ -322,6 +381,10 @@ class MCPOAuth2Validator(OAuth2Validator):
         loses the chain, so that getting access back takes a new consent.
         """
         if not refresh_tokens_enabled():
+            return False
+        # An MCP client by name only: it registered an address elsewhere. The
+        # consumer's own clients in the same project are none of our business.
+        if is_mcp_application_name(client.name) and not is_mcp_application(client):
             return False
         if not super().validate_refresh_token(
             refresh_token, client, request, *args, **kwargs

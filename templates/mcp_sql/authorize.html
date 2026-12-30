@@ -5,19 +5,27 @@
 {% comment %}
 Package default consent page. Layout-agnostic (extends DOT's bundled base);
 consumers re-theme by overriding `mcp_sql/authorize.html` in their own
-template dir. Shows `resource_name` (the configured MCP server display name,
-injected by `MCPAuthorizationView.render_to_response`) instead of DOT's
-opaque per-client `application.name`.
+template dir. `MCPAuthorizationView.render_to_response` provides
+`resource_name` (the MCP server), `client_label` (who asks) and
+`client_destination` (where the code goes). Show all three. Do not show
+`application.name`: a client that registered itself chose the end of it.
 {% endcomment %}
 {% block content %}
   <div class="block-center">
     {% if not error %}
       <form id="authorizationForm" method="post">
-        <h3 class="block-center-heading">{% trans "Authorize" %} {{ resource_name|default:application.name }}?</h3>
+        <h3 class="block-center-heading">{% trans "Authorize" %} {{ resource_name }}?</h3>
         {% csrf_token %}
         {% for field in form %}
           {% if field.is_hidden %}{{ field }}{% endif %}
         {% endfor %}
+        <p>
+          {% trans "Client" %}: <strong>{{ client_label }}</strong>
+        </p>
+        <p>
+          {% trans "Access will be sent to" %}: <strong>{{ client_destination }}</strong>
+        </p>
+        <p>{% trans "Continue only if you started this yourself just now." %}</p>
         <p>{% trans "Application requires the following permissions" %}</p>
         <ul>
           {% for scope in scopes_descriptions %}<li>{{ scope }}</li>{% endfor %}

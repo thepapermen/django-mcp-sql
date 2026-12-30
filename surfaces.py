@@ -54,7 +54,6 @@ See `docs/architecture.md` "Tool surfaces" for the threat model.
 
 import functools
 import inspect
-import ipaddress
 import json
 import logging
 import re
@@ -77,7 +76,9 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from mcp_sql import fencing
 from mcp_sql import observability
+from mcp_sql.models import AuditedClient
 from mcp_sql.models import MCPQueryLog
+from mcp_sql.models import storable_ip
 from mcp_sql.models import storable_text
 from mcp_sql.schemas import OutcomeReason
 from mcp_sql.views.mcp_endpoint import _close_conns_after
@@ -152,14 +153,14 @@ class SurfaceContext:
     (an active account, MFA, the surface's permission, a live session when
     `SESSION_MODEL` is set) for THIS
     `surface`, with a token carrying its scope. `token_id` / `client_ip` /
-    `client_redirect` are the audit attribution `/mcp/sql/` records too.
+    `client` are the audit attribution `/mcp/sql/` records too.
     """
 
     user: "AbstractBaseUser"
     surface: "ToolSurface"
     token_id: str
     client_ip: str | None
-    client_redirect: str = ""
+    client: AuditedClient | None = None
 
     async def run_sync(
         self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any
@@ -227,24 +228,6 @@ def _audit_arguments(arguments: dict[str, Any]) -> str:
     return text
 
 
-def _storable_ip(client_ip: str | None) -> str | None:
-    """`client_ip` as the audit row's `GenericIPAddressField` stores it: one
-    address, or None. `REMOTE_ADDR` is whatever the WSGI server or a
-    real-IP middleware set — a forwarded list such as `"1.2.3.4, 5.6.7.8"`
-    (psycopg 3's inet adapter refuses it with `ValueError`), or an IPv6
-    zone (`fe80::1%eth0`, which inet has no syntax for) — and a call is not
-    refused over its attribution."""
-    if not client_ip:
-        return None
-    try:
-        address = ipaddress.ip_address(client_ip)
-    except ValueError:
-        return None
-    if isinstance(address, ipaddress.IPv6Address) and address.scope_id:
-        return None
-    return str(address)
-
-
 def _record_call(
     ctx: SurfaceContext, tool: str, arguments: dict[str, Any]
 ) -> "CallLimit | None":
@@ -284,8 +267,9 @@ def _record_call(
             rejection_reason="" if within_budget else OutcomeReason.CALL_LIMIT,
             raw_sql=_audit_arguments(arguments),
             started_at=timezone.now(),
-            client_ip=_storable_ip(ctx.client_ip),
-            client_redirect=ctx.client_redirect,
+            client_ip=storable_ip(ctx.client_ip),
+            application_name=ctx.client.name if ctx.client else None,
+            client_redirect=ctx.client.redirect if ctx.client else "",
         )
     except Exception:
         logger.exception(

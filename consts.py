@@ -1,25 +1,81 @@
-"""Cross-module logic helpers for the MCP read-only SQL surface.
+"""Which OAuth clients this server serves.
 
-Holds `is_mcp_application_name`, the single predicate that recognises an
-MCP-purpose DOT Application from its name. It is logic — combining the
-canonical-name and DCR-prefix shapes — rather than a constant; the
-identifier strings themselves live on the settings accessor
-(`mcp_sql_settings.APPLICATION_NAME` / `.APPLICATION_NAME_PREFIX` / `.SCOPE`).
+`is_mcp_application` is the check for a client; `is_mcp_application_name` is its
+part that needs only the name. The names themselves are settings
+(`mcp_sql_settings.APPLICATION_NAME` / `.APPLICATION_NAME_PREFIX`).
 """
 
 import re
+from typing import TYPE_CHECKING
 
 from mcp_sql.conf import mcp_sql_settings
 
-# DCR mints Application names as
-# `f"{APPLICATION_NAME_PREFIX}{secrets.token_urlsafe(16)}"`, and
-# `token_urlsafe(16)` is always 22 URL-safe-base64 chars. Validating the
-# suffix *shape* (not just the prefix) means only the canonical name and
-# genuinely DCR-minted names are recognised as MCP-purpose: a hand-created
-# `mcp-sql-superuser` or a path-traversal-shaped `mcp-sql-../../x` does not
-# match, where a bare `startswith` would accept them. Tracks
-# registration's token size.
-_DCR_SUFFIX_RE = re.compile(r"[A-Za-z0-9_-]{22}")
+if TYPE_CHECKING:
+    from oauth2_provider.models import Application
+
+# What `/o/register` appends to `APPLICATION_NAME_PREFIX`: `secrets.token_urlsafe(16)`
+# (always 22 characters) and, optionally, `.` + the name the client gave itself
+# (`client_name_suffix`). The exact shape is required, not just the prefix, so a
+# hand-created `mcp-sql-superuser` or `mcp-sql-../../x` is not recognised.
+CLIENT_NAME_MAX_LENGTH = 32
+_DCR_SUFFIX_RE = re.compile(
+    r"[A-Za-z0-9_-]{22}"
+    rf"(\.(?=[a-z0-9-]{{1,{CLIENT_NAME_MAX_LENGTH}}}\Z)[a-z0-9]+(-[a-z0-9]+)*)?"
+)
+
+# RFC 8252 §7.3: http on a loopback address, any port. It advises against
+# `localhost`, which most clients use anyway. One regular expression instead of
+# `urlparse` plus conditions: nothing here can be read differently by a browser.
+_LOOPBACK_REDIRECT_RE = re.compile(
+    r"http://(?:127\.0\.0\.1|\[::1\]|localhost)(?::([0-9]{1,5}))?(?:[/?][!-~]*)?"
+)
+
+
+def is_loopback_redirect(uri: str) -> bool:
+    """Whether `uri` is one address on the user's own computer.
+
+    DOT keeps an Application's addresses in one string, split on whitespace: an
+    accepted `"http://127.0.0.1/cb http://evil.example/"` would be two addresses.
+    """
+    match = _LOOPBACK_REDIRECT_RE.fullmatch(uri)
+    return (
+        match is not None
+        and int(match[1] or 80) <= 65535  # noqa: PLR2004 — the highest port
+        and "#" not in uri
+        and "\\" not in uri  # a browser reads it as `/`
+    )
+
+
+def client_name_suffix(client_name: object) -> str:
+    """`.claude-code` for `"Claude Code"`: what a self-registered client calls itself,
+    for people who read the audit log. A claim, not proof. Empty without a usable
+    name (missing, not a string, not ASCII)."""
+    if not isinstance(client_name, str) or not client_name.isascii():
+        return ""
+    words = re.sub(r"[^a-z0-9]+", "-", client_name.lower()).strip("-")
+    words = words[:CLIENT_NAME_MAX_LENGTH].strip("-")
+    return f".{words}" if words else ""
+
+
+def is_self_registered_name(name: str) -> bool:
+    """Whether `/o/register` made this Application name."""
+    prefix = mcp_sql_settings.APPLICATION_NAME_PREFIX
+    return name.startswith(prefix) and bool(
+        _DCR_SUFFIX_RE.fullmatch(name[len(prefix) :])
+    )
+
+
+def is_mcp_application(application: "Application") -> bool:
+    """Whether this server serves `application`: recognised by its name and, if it
+    registered itself, every address it registered is on the user's own computer.
+
+    Older versions registered others too. Such a client gets no consent page, and its
+    tokens are refused.
+    """
+    if is_self_registered_name(application.name):
+        addresses = application.redirect_uris.split()
+        return bool(addresses) and all(map(is_loopback_redirect, addresses))
+    return is_mcp_application_name(application.name)
 
 
 def is_mcp_application_name(name: str) -> bool:
@@ -32,7 +88,8 @@ def is_mcp_application_name(name: str) -> bool:
       provisioned client from migration 0005; and
     * `APPLICATION_NAME_PREFIX` followed by a DCR token suffix. The prefix
       carries a trailing dash, so `startswith` matches ONLY dynamically-
-      registered clients (`mcp-sql-<urlsafe16>`), never the canonical name.
+      registered clients (`mcp-sql-<urlsafe16>`, with or without a client
+      name after it), never the canonical name.
 
     The prefix branch additionally requires the suffix to match the DCR
     token shape (`_DCR_SUFFIX_RE`): `startswith` alone would also accept a
@@ -41,8 +98,7 @@ def is_mcp_application_name(name: str) -> bool:
     See `docs/architecture.md` ("Watch out: trailing dash on APPLICATION_NAME_PREFIX")
     for the rationale and the deliberately-looser logout-signal match.
 
-    `MCPOAuth2Validator` and `MCPOAuth2Authentication` call this; centralising
-    the comparison keeps those two call sites in sync.
+    To decide whether to serve a client, use `is_mcp_application`.
     """
     if name == mcp_sql_settings.APPLICATION_NAME:
         return True
@@ -56,7 +112,4 @@ def is_mcp_application_name(name: str) -> bool:
     # How cloud logins work: docs/oauth.md → "Cloud clients".
     if name in mcp_sql_settings.cloud_clients():
         return True
-    prefix = mcp_sql_settings.APPLICATION_NAME_PREFIX
-    return name.startswith(prefix) and bool(
-        _DCR_SUFFIX_RE.fullmatch(name[len(prefix) :])
-    )
+    return is_self_registered_name(name)

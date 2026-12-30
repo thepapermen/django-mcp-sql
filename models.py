@@ -1,8 +1,17 @@
+import ipaddress
 import re
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+from typing import Any
+from typing import Self
 
 from django.conf import settings
+from django.contrib.auth import get_user_model
 from django.db import models
 from mcp_sql.schemas import AuthRejectionReason
+
+if TYPE_CHECKING:
+    from oauth2_provider.models import AbstractApplication
 
 # A lone UTF-16 surrogate survives JSON decoding (`"\ud800"` is valid JSON) but
 # not UTF-8 encoding: psycopg would refuse the audit insert.
@@ -12,6 +21,60 @@ _LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
 def storable_text(text: str) -> str:
     """`text` with what Postgres refuses replaced: NUL, and a lone surrogate."""
     return _LONE_SURROGATE_RE.sub("\ufffd", text.replace("\x00", "␀"))
+
+
+def storable_ip(client_ip: str | None) -> str | None:
+    """`client_ip` as an audit row's `GenericIPAddressField` stores it: one
+    address, or None. `REMOTE_ADDR` is whatever the WSGI server or a
+    real-IP middleware set — a forwarded list such as `"1.2.3.4, 5.6.7.8"`
+    (psycopg 3's inet adapter refuses it with `ValueError`), or an IPv6
+    zone (`fe80::1%eth0`, which inet has no syntax for) — and a row is not
+    lost over it."""
+    if not client_ip:
+        return None
+    try:
+        address = ipaddress.ip_address(client_ip)
+    except ValueError:
+        return None
+    if isinstance(address, ipaddress.IPv6Address) and address.scope_id:
+        return None
+    return str(address)
+
+
+def user_key_if_passwords(user: object) -> Any:
+    """The key of `user`'s row in the user table if that table stores passwords, or
+    None. None also for an unsaved user and for anyone else with a password: a project
+    may have a second model of people, whose keys mean other people.
+    """
+    model = get_user_model()
+    if not isinstance(user, model) or not any(
+        field.attname == "password" for field in model._meta.concrete_fields
+    ):
+        return None
+    # Not `user.pk`: a subclass with a table of its own may have another key.
+    return getattr(user, model._meta.pk.attname)
+
+
+CLIENT_REDIRECT_MAX_LENGTH = 1024
+_CUT_MARK = "…[truncated]"
+
+
+@dataclass(frozen=True)
+class AuditedClient:
+    """The OAuth client behind a token, as the audit rows record it."""
+
+    name: str
+    redirect: str
+
+    @classmethod
+    def of(cls, application: "AbstractApplication") -> Self:
+        """A client may have registered more addresses than the column holds, and
+        must not lose its rows by that."""
+        redirect = application.redirect_uris or ""
+        if len(redirect) > CLIENT_REDIRECT_MAX_LENGTH:
+            kept = CLIENT_REDIRECT_MAX_LENGTH - len(_CUT_MARK)
+            redirect = redirect[:kept] + _CUT_MARK
+        return cls(name=application.name, redirect=redirect)
 
 
 class MCPQueryLog(models.Model):
@@ -79,6 +142,14 @@ class MCPQueryLog(models.Model):
     # and a metadata tool. `row_count` is NULL for all three of those.
     result_bytes = models.PositiveIntegerField(null=True, blank=True)
     client_ip = models.GenericIPAddressField(null=True, blank=True)
+    # The OAuth client the token was issued to: `mcp-sql`, `mcp-sql-cloud.<name>`, or
+    # `mcp-sql-<token>[.<name it gave itself>]`, whose last part is a claim, not proof.
+    # NULL on rows from before this column. Not `default=""`, for the sake of a
+    # rolling deploy: the previous version does not send the column, and a NOT NULL
+    # one would refuse its rows.
+    application_name = models.CharField(  # noqa: DJ001 — see above
+        max_length=255, null=True, blank=True
+    )
     # The OAuth redirect_uri the presenting token was issued against — i.e.
     # WHERE the authorization code was delivered. For an "exact" cloud client
     # this is the provider's true callback (the "auth url cannot lie" ground
@@ -86,10 +157,11 @@ class MCPQueryLog(models.Model):
     # for a "prefix" cloud client it's the provider host+path prefix; for the
     # canonical / loopback DCR clients it's the loopback URI. Blank on
     # pre-existing rows (no data migration). Sourced from the token's
-    # `application.redirect_uris` in `views/mcp_endpoint.py`, where the token
-    # object is in hand, and threaded to the executor like `token_id`. How
+    # `application.redirect_uris` (`AuditedClient.of`, which cuts a longer one). How
     # cloud logins produce this value: docs/oauth.md → "Cloud clients".
-    client_redirect = models.CharField(max_length=1024, blank=True, default="")
+    client_redirect = models.CharField(
+        max_length=CLIENT_REDIRECT_MAX_LENGTH, blank=True, default=""
+    )
     error = models.TextField(blank=True, default="")
 
     class Meta:
@@ -119,10 +191,10 @@ class MCPAuthRejectionLog(models.Model):
 
     Two event classes, both keyed to a real user (see
     `schemas.AuthRejectionReason`): per-request gate denials written by
-    `MCPOAuth2Authentication.authenticate`, and logout-driven token
-    revocations written by `signals.revoke_mcp_tokens_on_logout`
-    (`reason=SESSION_LOGOUT`). The table answers "when/why did this user
-    lose MCP access?".
+    `MCPOAuth2Authentication.authenticate`, and token revocations on a logout
+    or a password change, written by `signals._revoke_and_audit`
+    (`reason=SESSION_LOGOUT` / `PASSWORD_CHANGED`). The table answers
+    "when/why did this user lose MCP access?".
 
     Separate from `MCPQueryLog` by design. These events happen BEFORE (or
     instead of) a query being evaluated; conflating them in MCPQueryLog
@@ -149,7 +221,7 @@ class MCPAuthRejectionLog(models.Model):
     # mirrors `OutcomeReason`). Imported here only for the `choices=` kwarg
     # so admin and migration state record the closed set. Two writers
     # reference the enum directly: `auth.py` for per-request gate denials,
-    # and `signals.py` for the `SESSION_LOGOUT` revocation row. Note: the
+    # and `signals.py` for the revocation rows. Note: the
     # high-volume "bad / expired / unknown bearer" path is deliberately
     # absent from the enum and from this table — see `AuthRejectionReason`'s
     # docstring for the django-axes-on-Redis deferral rationale.
@@ -179,6 +251,10 @@ class MCPAuthRejectionLog(models.Model):
                 AuthRejectionReason.SESSION_LOGOUT,
                 "MCP tokens revoked on user logout",
             ),
+            (
+                AuthRejectionReason.PASSWORD_CHANGED,
+                "MCP tokens revoked on password change",
+            ),
         )
     )
 
@@ -191,8 +267,10 @@ class MCPAuthRejectionLog(models.Model):
     application_name = models.CharField(max_length=255, blank=True, default="")
     # The token's Application `redirect_uris` at rejection time — the same
     # attribution as `MCPQueryLog.client_redirect`. Blank when there is no
-    # token in hand (e.g. the SESSION_LOGOUT revocation rows).
-    client_redirect = models.CharField(max_length=1024, blank=True, default="")
+    # token in hand (the revocation rows).
+    client_redirect = models.CharField(
+        max_length=CLIENT_REDIRECT_MAX_LENGTH, blank=True, default=""
+    )
     reason = models.CharField(max_length=64, choices=REASON_CHOICES)
     error = models.TextField(blank=True, default="")
     client_ip = models.GenericIPAddressField(null=True, blank=True)
