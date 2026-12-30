@@ -200,7 +200,7 @@ def _consume_call_budget(ctx: SurfaceContext) -> bool:
     try:
         cache.add(key, 0, timeout=limit.window_seconds)
         count = cache.incr(key)
-    except Exception:  # noqa: BLE001 — fail-open on any backend's error type
+    except Exception:  # fail-open on any backend's error type
         logger.warning(
             "MCP surface %s call counter failed (user pk=%s); call allowed",
             ctx.surface.name,

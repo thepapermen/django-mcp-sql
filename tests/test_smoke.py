@@ -117,7 +117,7 @@ class TestFirstWhitelistedTable:
         needs an actually-granted table, so this is a hard error, not a skip."""
         profile = Command._smoke_profile(None)
         with pytest.raises(
-            CommandError, match="empty\n? *ALLOWED_MODELS|ALLOWED_MODELS"
+            CommandError, match=r"empty\n? *ALLOWED_MODELS|ALLOWED_MODELS"
         ):
             Command._first_whitelisted_table(profile)
 

@@ -320,8 +320,10 @@ class TestReconcile:
         "sql",
         [
             f"GRANT UPDATE ({SECRET_COL}) ON {TABLE} TO {ROLE}",
-            f"CREATE SCHEMA other CREATE TABLE {TABLE} (label text, x text);"
-            f"GRANT SELECT (x) ON other.{TABLE} TO {ROLE}",
+            (
+                f"CREATE SCHEMA other CREATE TABLE {TABLE} (label text, x text);"
+                f"GRANT SELECT (x) ON other.{TABLE} TO {ROLE}"
+            ),
         ],
         ids=["other privilege", "other schema"],
     )
@@ -412,8 +414,10 @@ class TestReconcile:
         call_command("mcp_sql_grants", "--apply", stdout=out)
         assert out.getvalue().splitlines() == [
             f'REVOKE SELECT ON "{TABLE}" FROM {ROLE};',
-            f'GRANT SELECT ("label", "owner_id", "widget_ptr_id") ON "{TABLE}" '
-            f"TO {ROLE};",
+            (
+                f'GRANT SELECT ("label", "owner_id", "widget_ptr_id") ON "{TABLE}" '
+                f"TO {ROLE};"
+            ),
             "Applied: +1 grant(s), -1 revoke(s) across 1 profile(s).",
         ]
 
@@ -749,10 +753,14 @@ class TestErrorTextHidesTheColumn:
         "sql",
         [
             f'SELECT "Secret Valu" FROM {TABLE}',
-            f"SELECT 1 AS v FROM {TABLE} a(w, l) CROSS JOIN {TABLE} b(x, y)"
-            f" NATURAL JOIN {TABLE} c",
-            f"SELECT x.* FROM (SELECT * FROM {TABLE}) x"
-            " GROUP BY x.widget_ptr_id, x.label",
+            (
+                f"SELECT 1 AS v FROM {TABLE} a(w, l) CROSS JOIN {TABLE} b(x, y)"
+                f" NATURAL JOIN {TABLE} c"
+            ),
+            (
+                f"SELECT x.* FROM (SELECT * FROM {TABLE}) x"
+                " GROUP BY x.widget_ptr_id, x.label"
+            ),
         ],
     )
     def test_agent_does_not_see_it(self, settings, sql):

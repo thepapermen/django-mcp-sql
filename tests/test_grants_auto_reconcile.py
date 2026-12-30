@@ -255,8 +255,8 @@ class TestAuditGrantsDriftSignal:
                 },
             },
         }
-        patched_grants["role_exists"].side_effect = (
-            lambda role: role == "mcp_readonly_role"
+        patched_grants["role_exists"].side_effect = lambda role: (
+            role == "mcp_readonly_role"
         )
         patched_grants["declared_tables"].side_effect = lambda profile: (
             {"auth.Permission": "auth_permission"}
