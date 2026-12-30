@@ -267,6 +267,26 @@ class MCPOAuth2Validator(OAuth2Validator):
             client_id, redirect_uri, request, *args, **kwargs
         )
 
+    def validate_response_type(
+        self, client_id, response_type, client, request, *args, **kwargs
+    ):
+        """Require an S256 code challenge, which is all that discovery advertises.
+
+        oauthlib also takes `plain`, and has no hook of its own to refuse it. It calls
+        this one before the consent page and again before it issues a code.
+        """
+        if not super().validate_response_type(
+            client_id, response_type, client, request, *args, **kwargs
+        ):
+            return False
+        if request.code_challenge_method != "S256" or not _S256_CHALLENGE_RE.fullmatch(
+            request.code_challenge or ""
+        ):
+            raise InvalidRequestError(
+                description="An S256 code_challenge is required.", request=request
+            )
+        return True
+
     def validate_scopes(self, client_id, scopes, client, request, *args, **kwargs):
         """Admit exactly ONE MCP scope: `mcp:sql`, or one tool surface's.
 
@@ -318,16 +338,7 @@ class MCPOAuth2Validator(OAuth2Validator):
         what the gate saw (a tampered consent form, a future DOT path) is
         refused rather than minted. `access_denied` goes back to the client
         like a declined consent.
-
-        And only with an S256 code challenge, which is all that discovery
-        advertises: oauthlib also takes `plain`, and has no hook to refuse it.
         """
-        if request.code_challenge_method != "S256" or not _S256_CHALLENGE_RE.fullmatch(
-            request.code_challenge or ""
-        ):
-            raise InvalidRequestError(
-                description="An S256 code_challenge is required.", request=request
-            )
         user = getattr(request, "user", None)
         if user is None or not mcp_sql_settings.entitled_to_scopes(
             user, request.scopes or []

@@ -13,6 +13,7 @@ from typing import Any
 
 from django.apps import AppConfig
 from django.contrib.auth import get_user_model
+from django.contrib.auth.hashers import is_password_usable
 from django.contrib.auth.models import Group
 from django.contrib.auth.signals import user_logged_out
 from django.db import DatabaseError
@@ -75,6 +76,12 @@ def revoke_mcp_tokens_on_logout(
     )
 
 
+def _stored_password(user: Any, using: str) -> str | None:
+    rows = User._base_manager.using(using).filter(pk=user_key_if_passwords(user))
+    password: str | None = rows.values_list("password", flat=True).first()
+    return password
+
+
 @receiver(pre_save)
 def note_password_change(
     sender: object,
@@ -85,15 +92,13 @@ def note_password_change(
     **kwargs: object,
 ) -> None:
     # Not connected with `sender=User`: a proxy or a subclass sends its own class.
-    key = user_key_if_passwords(instance)
     if (
         raw
-        or key is None
+        or user_key_if_passwords(instance) is None
         or (update_fields is not None and "password" not in update_fields)
     ):
         return
-    stored = User._base_manager.using(using).filter(pk=key)
-    old_password = stored.values_list("password", flat=True).first()
+    old_password = _stored_password(instance, using)
     if old_password != instance.password:
         instance._mcp_sql_old_password = old_password
 
@@ -107,10 +112,17 @@ def revoke_mcp_tokens_on_password_change(
     A login that upgrades the stored hash is a change too: once per user after the
     hasher or its iterations change. `QuerySet.update()` and raw SQL send no signal.
     """
-    # Compared once more: a save that failed must not count later. Other receivers may
-    # hash the password in between, or save the user again before this one runs.
     old_password = instance.__dict__.pop("_mcp_sql_old_password", None)
-    if old_password is None or old_password == instance.password:
+    if old_password is None:
+        return
+    # What is stored, not what the instance has: the save that noted the change may
+    # have failed, and this is a later one.
+    new_password = _stored_password(instance, using)
+    if new_password == old_password:
+        return
+    # Each `set_unusable_password()` stores another random text. A project with SSO may
+    # call it at every login.
+    if not (is_password_usable(old_password) or is_password_usable(new_password)):
         return
     changed_at = timezone.now()
     transaction.on_commit(

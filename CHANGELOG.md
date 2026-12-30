@@ -45,7 +45,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   `MCPAuthRejectionLog`. A login that upgrades the stored password hash counts as a change,
   so expect one reconnect per user after you change the hasher or a Django release raises
   its iterations. Not noticed: `QuerySet.update()`, `bulk_update()`, `loaddata` and raw SQL.
-  Saving a user costs one more query, unless `update_fields` leaves the password out.
+  Neither is `set_unusable_password()` for a user whose password is unusable already.
+  Saving a user costs one more query, or two when the password changes, unless
+  `update_fields` leaves the password out.
 - **Breaking, if you call these**: a tool of yours finds the client's redirect in
   `ctx.client.redirect` (it was `ctx.client_redirect`), and `executor.run_query()` takes
   `client=AuditedClient(...)` instead of `client_redirect=`.

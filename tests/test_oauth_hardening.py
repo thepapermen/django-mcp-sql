@@ -494,7 +494,8 @@ class TestPKCE:
         "change",
         [
             {"code_challenge_method": "plain"},
-            {"code_challenge_method": ""},  # means `plain`
+            {"code_challenge_method": ""},
+            {"code_challenge_method": None},  # left out: means `plain`
             {"code_challenge": "a" * 42},
             {"code_challenge": "a" * 44},
             {"code_challenge": "a" * 42 + "="},
@@ -503,9 +504,12 @@ class TestPKCE:
     )
     def test_only_s256(self, signed_in, change):
         params = authorize_params(pkce_pair()[1]) | change | {"allow": "Authorize"}
-        query = redirect_query(signed_in.post(reverse("authorize"), params))
-        assert query["error"] == ["invalid_request"]
-        assert query["state"] == ["st4te"]
+        params = {name: value for name, value in params.items() if value is not None}
+        # Before the consent page, and for a form that did not come from one.
+        for send in (signed_in.get, signed_in.post):
+            query = redirect_query(send(reverse("authorize"), params))
+            assert query["error"] == ["invalid_request"]
+            assert query["state"] == ["st4te"]
         assert not Grant.objects.exists()
 
 
@@ -695,8 +699,16 @@ class TestPasswordChange:
         user.save(update_fields=["password"])
         assert not self._alive(token)
 
-    def test_unusable_password(self, mcp_user, token):
+    def test_unusable_password(self, mcp_user, mcp_app, token):
         mcp_user.set_unusable_password()
+        mcp_user.save()
+        assert not self._alive(token)
+        # Once more, as a project with SSO may do at every login.
+        token = _token(mcp_user, mcp_app)
+        mcp_user.set_unusable_password()
+        mcp_user.save()
+        assert self._alive(token)
+        mcp_user.set_password(PASSWORD)
         mcp_user.save()
         assert not self._alive(token)
 
@@ -766,14 +778,18 @@ class TestPasswordChange:
         with _password_unchanged(user, request=None):
             pass
 
-    def test_a_save_that_failed_does_not_count_later(self, mcp_user, token):
+    @pytest.mark.parametrize("refreshed", [True, False])
+    def test_a_save_that_failed_does_not_count_later(self, mcp_user, token, refreshed):
         stored = mcp_user.password
         mcp_user.password, mcp_user.username = "changed", None
         with pytest.raises(Exception, match="null value"), transaction.atomic():
             mcp_user.save()
-        mcp_user.refresh_from_db()
-        assert mcp_user.password == stored
-        mcp_user.save()
+        if refreshed:
+            mcp_user.refresh_from_db()
+            assert mcp_user.password == stored
+            mcp_user.save()
+        else:
+            mcp_user.save(update_fields=["first_name"])
         assert self._alive(token)
 
     def test_another_table_of_people_with_passwords(self, mcp_user, token):

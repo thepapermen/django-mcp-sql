@@ -117,7 +117,7 @@ def authorization_server_metadata(request):
 
     `code_challenge_methods_supported: ["S256"]` is the canonical
     advertisement of the S256-only PKCE posture; the matching enforcement
-    lives in `oauth.py::MCPOAuth2Validator.save_authorization_code`.
+    lives in `oauth.py::MCPOAuth2Validator.validate_response_type`.
     `token_endpoint_auth_methods_supported: ["none"]` reflects the
     public-client setup (no client_secret); same posture applies to the
     revocation endpoint per RFC 8414 §2.
