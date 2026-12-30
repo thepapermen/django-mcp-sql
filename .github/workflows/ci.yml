@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       # Ragged Django × Python matrix (each leg resolves the NEWEST in-range
-      # DRF/DOT/allauth for its Django line, so the 6.0 legs pull DRF 3.17).
+      # DRF/DOT/allauth for its Django line).
       # The columns are ragged because the interpreters differ per Django:
       # 6.0 dropped Python 3.11, and 4.2 never supported 3.13.
       matrix:

@@ -91,7 +91,7 @@ in all), and creates a public-client Application named
 ends with it: `mcp-sql-<urlsafe-token>.claude-code`. That tells you which program
 it says it is, in the audit log; anyone can register under any name, so do not
 trust it. The consent page does not show it. A self-registered client with a
-stored address elsewhere is refused at every endpoint.
+stored address elsewhere gets no consent page, and its tokens are refused.
 
 **What Claude Code does on first `claude mcp add` + tool use**:
 

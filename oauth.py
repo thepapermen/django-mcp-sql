@@ -16,6 +16,7 @@ from typing import Any
 from urllib.parse import unquote
 from urllib.parse import urlparse
 
+from django.contrib.auth import get_user_model
 from django.db import router
 from django.db import transaction
 from django.utils import timezone
@@ -24,6 +25,7 @@ from mcp_sql.conf import refresh_tokens_enabled
 from mcp_sql.consts import is_mcp_application
 from mcp_sql.consts import is_mcp_application_name
 from mcp_sql.models import MCPRefreshTokenFamily
+from mcp_sql.models import user_key_if_passwords
 from oauth2_provider.models import Application
 from oauth2_provider.models import get_access_token_model
 from oauth2_provider.models import get_grant_model
@@ -72,6 +74,27 @@ def _oldest_live_consent() -> datetime:
     )
 
 
+@contextmanager
+def _password_unchanged(user: Any, request: Any) -> Iterator[None]:
+    """Refuse a user whose password is no longer the one this request signed in with,
+    and make a change wait until the block's writes are committed.
+
+    The change deletes the codes it finds. Without this, a code saved a moment later
+    would survive it. Not covered: a consent during a logout.
+    """
+    key = user_key_if_passwords(user)
+    if key is None:
+        yield
+        return
+    users = get_user_model()._base_manager
+    using = router.db_for_write(users.model)
+    with transaction.atomic(using=using):
+        row = users.using(using).select_for_update(no_key=True).filter(pk=key)
+        if row.values_list("password", flat=True).first() != user.password:
+            raise AccessDeniedError(request=request)
+        yield
+
+
 def _live_families() -> Any:
     """Consent records within the cap, on the database they are written to
     (a replica could lag behind the exchange that wrote one)."""
@@ -86,7 +109,7 @@ def _lock_token_source(request: Any, using: str) -> datetime:
 
     Called first in the saving transaction. oauthlib validated the code or
     refresh token before that transaction, and a logout can delete it in
-    between (`signals._revoke_and_audit_on_logout` deletes codes and consent
+    between (`signals._delete_mcp_tokens` deletes codes and consent
     records before tokens). Such a request finds nothing to lock and is
     refused; one already holding the lock makes the logout wait, and so see
     and delete the new tokens too.
@@ -233,6 +256,10 @@ class MCPOAuth2Validator(OAuth2Validator):
         Why cloud clients need this + the exact-vs-prefix rationale:
         `docs/oauth.md` → "Cloud clients".
         """
+        try:
+            urlparse(redirect_uri).port  # noqa: B018 — DOT ignores it on loopback
+        except ValueError:
+            return False
         cloud = mcp_sql_settings.cloud_clients().get(client_id)
         if cloud is not None and cloud.redirect_match == "prefix":
             return _redirect_under_prefix(redirect_uri, cloud.redirect_uri)
@@ -263,13 +290,14 @@ class MCPOAuth2Validator(OAuth2Validator):
         )
 
     def validate_user(self, username, password, client, request, *args, **kwargs):
-        """No password sign-in for an MCP client.
+        """No password sign-in, except for the consumer's own password clients.
 
         DOT checks the password before it refuses the grant, and answered a right
-        and a wrong one differently: anyone could test passwords. The consumer's own
-        clients in the same project are not affected.
+        and a wrong one differently: anyone could test passwords.
         """
-        if is_mcp_application_name(client.name):
+        if is_mcp_application_name(client.name) or not client.allows_grant_type(
+            client.GRANT_PASSWORD
+        ):
             return False
         return super().validate_user(
             username, password, client, request, *args, **kwargs
@@ -305,9 +333,10 @@ class MCPOAuth2Validator(OAuth2Validator):
             user, request.scopes or []
         ):
             raise AccessDeniedError(request=request)
-        return super().save_authorization_code(
-            client_id, code, request, *args, **kwargs
-        )
+        with _password_unchanged(user, request):
+            return super().save_authorization_code(
+                client_id, code, request, *args, **kwargs
+            )
 
     # DOT reads the code again in each of these, assuming it is still there
     # after `validate_code`: a logout in between would be a 500.

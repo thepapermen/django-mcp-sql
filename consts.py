@@ -69,8 +69,8 @@ def is_mcp_application(application: "Application") -> bool:
     """Whether this server serves `application`: recognised by its name and, if it
     registered itself, every address it registered is on the user's own computer.
 
-    Older versions registered others too. Such a client is refused everywhere,
-    its tokens included.
+    Older versions registered others too. Such a client gets no consent page, and its
+    tokens are refused.
     """
     if is_self_registered_name(application.name):
         addresses = application.redirect_uris.split()

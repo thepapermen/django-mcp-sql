@@ -8,11 +8,11 @@ post_migrate (advisory only — apply happens via `mcp_sql_grants --apply`).
 See `docs/architecture.md` file-map row for `signals.py`."""
 
 import logging
+from typing import TYPE_CHECKING
 from typing import Any
 
 from django.apps import AppConfig
 from django.contrib.auth import get_user_model
-from django.contrib.auth.base_user import AbstractBaseUser
 from django.contrib.auth.models import Group
 from django.contrib.auth.signals import user_logged_out
 from django.db import DatabaseError
@@ -33,7 +33,11 @@ from mcp_sql.grants import reconcile_grants
 from mcp_sql.models import MCPAuthRejectionLog
 from mcp_sql.models import MCPRefreshTokenFamily
 from mcp_sql.models import storable_ip
+from mcp_sql.models import user_key_if_passwords
 from mcp_sql.schemas import AuthRejectionReason
+
+if TYPE_CHECKING:
+    from django.contrib.auth.base_user import AbstractBaseUser
 
 logger = logging.getLogger(__name__)
 
@@ -71,13 +75,6 @@ def revoke_mcp_tokens_on_logout(
     )
 
 
-def _is_user_with_password(instance: object) -> bool:
-    # Not every `AbstractBaseUser`: a project may have a second model of people with
-    # passwords, whose keys mean other people. A proxy of the user model counts, so
-    # the receivers cannot be connected with `sender=User`.
-    return isinstance(instance, User) and isinstance(instance, AbstractBaseUser)
-
-
 @receiver(pre_save)
 def note_password_change(
     sender: object,
@@ -87,20 +84,17 @@ def note_password_change(
     update_fields: "frozenset[str] | None",
     **kwargs: object,
 ) -> None:
-    if not _is_user_with_password(instance):
-        return
-    instance._mcp_sql_password_changed = False
+    # Not connected with `sender=User`: a proxy or a subclass sends its own class.
+    key = user_key_if_passwords(instance)
     if (
         raw
-        or instance.pk is None
-        or "password" in instance.get_deferred_fields()
+        or key is None
         or (update_fields is not None and "password" not in update_fields)
     ):
         return
-    stored = User._base_manager.using(using).filter(pk=instance.pk)
-    instance._mcp_sql_password_changed = stored.exclude(
-        password=instance.password
-    ).exists()
+    stored = User._base_manager.using(using).filter(pk=key)
+    if stored.exclude(password=instance.password).exists():
+        instance._mcp_sql_new_password = instance.password
 
 
 @receiver(post_save)
@@ -112,9 +106,10 @@ def revoke_mcp_tokens_on_password_change(
     A login that upgrades the stored hash is a change too: once per user after the
     hasher or its iterations change. `QuerySet.update()` and raw SQL send no signal.
     """
-    if not _is_user_with_password(instance) or not instance.__dict__.pop(
-        "_mcp_sql_password_changed", False
-    ):
+    # The value and not a flag: another receiver may save the user again before this
+    # one runs, and a save that failed must not count later.
+    new_password = instance.__dict__.pop("_mcp_sql_new_password", None)
+    if new_password is None or new_password != instance.password:
         return
     changed_at = timezone.now()
     transaction.on_commit(
@@ -178,6 +173,8 @@ def _revoke_and_audit(*, user, client_ip, started_at, reason):
     `logger.exception`) rather than surfacing as a 500 on something already
     done.
     """
+    if user.pk is None:  # deleted in the same transaction, and the tokens with it
+        return
     try:
         for attempt in range(1, _REVOKE_ATTEMPTS + 1):
             try:

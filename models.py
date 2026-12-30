@@ -2,9 +2,11 @@ import ipaddress
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
+from typing import Any
 from typing import Self
 
 from django.conf import settings
+from django.contrib.auth import get_user_model
 from django.db import models
 from mcp_sql.schemas import AuthRejectionReason
 
@@ -37,6 +39,20 @@ def storable_ip(client_ip: str | None) -> str | None:
     if isinstance(address, ipaddress.IPv6Address) and address.scope_id:
         return None
     return str(address)
+
+
+def user_key_if_passwords(user: object) -> Any:
+    """The key of `user`'s row in the user table if that table stores passwords, or
+    None. None also for an unsaved user and for anyone else with a password: a project
+    may have a second model of people, whose keys mean other people.
+    """
+    model = get_user_model()
+    if not isinstance(user, model) or not any(
+        field.attname == "password" for field in model._meta.concrete_fields
+    ):
+        return None
+    # Not `user.pk`: a subclass with a table of its own may have another key.
+    return getattr(user, model._meta.pk.attname)
 
 
 CLIENT_REDIRECT_MAX_LENGTH = 1024

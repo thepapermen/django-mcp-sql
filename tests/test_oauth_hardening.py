@@ -8,18 +8,25 @@ import json
 import secrets
 from datetime import timedelta
 from http import HTTPStatus
+from threading import Thread
 from types import ModuleType
 from types import SimpleNamespace
 
 import pytest
 from django.contrib.auth import get_user_model
 from django.contrib.auth.hashers import make_password
+from django.db import connections
 from django.db import transaction
+from django.db.models.signals import post_save
 from django.test import Client
+from django.test.client import BOUNDARY
+from django.test.client import MULTIPART_CONTENT
+from django.test.client import encode_multipart
 from django.urls import include
 from django.urls import path
 from django.urls import reverse
 from django.utils import timezone
+from mcp_sql import signals
 from mcp_sql.consts import client_name_suffix
 from mcp_sql.consts import is_loopback_redirect
 from mcp_sql.consts import is_mcp_application
@@ -28,6 +35,7 @@ from mcp_sql.models import CLIENT_REDIRECT_MAX_LENGTH
 from mcp_sql.models import AuditedClient
 from mcp_sql.models import MCPAuthRejectionLog
 from mcp_sql.models import MCPQueryLog
+from mcp_sql.oauth import _password_unchanged
 from mcp_sql.oauth import _redirect_under_prefix
 from mcp_sql.tests.oauth_flow import LOOPBACK
 from mcp_sql.tests.oauth_flow import authorize_params
@@ -36,13 +44,16 @@ from mcp_sql.tests.oauth_flow import exchange
 from mcp_sql.tests.oauth_flow import pkce_pair
 from mcp_sql.tests.oauth_flow import redirect_query
 from mcp_sql.tests.oauth_flow import sign_in
+from mcp_sql.tests.testapp.models import Employee
 from mcp_sql.tests.testapp.models import Person
+from mcp_sql.tests.testapp.models import SSOUser
 from mcp_sql.tests.testapp.models import UserProxy
 from mcp_sql.views.oauth_authorize import MCPAuthorizationView
 from mcp_sql.views.oauth_authorize import _client_destination
 from oauth2_provider.models import AccessToken
 from oauth2_provider.models import Application
 from oauth2_provider.models import Grant
+from oauth2_provider.oauth2_validators import OAuth2Validator
 
 pytestmark = [pytest.mark.django_db, pytest.mark.usefixtures("_isolated_mcp_cache")]
 
@@ -272,12 +283,23 @@ class TestPasswordGrant:
         )
         return response.status_code, response.content
 
-    def test_does_not_tell_whether_the_password_is_right(self, client, user, mcp_app):
-        right = self._answer(client, user, PASSWORD)
-        assert right == self._answer(client, user, "wrong")
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "mcp-sql",
+            SELF_REGISTERED,
+            "mcp-sql-cloud.claude",  # its entry was removed from the settings
+            "the project's own app",
+        ],
+    )
+    def test_does_not_tell_whether_the_password_is_right(self, client, user, name):
+        if not Application.objects.filter(name=name).exists():
+            _application(name)
+        right = self._answer(client, user, PASSWORD, name)
+        assert right == self._answer(client, user, "wrong", name)
         assert right[0] == HTTPStatus.BAD_REQUEST
 
-    def test_a_client_of_the_project_is_not_affected(self, client, user):
+    def test_a_password_client_of_the_project_is_not_affected(self, client, user):
         application = _application("the project's own app")
         application.authorization_grant_type = Application.GRANT_PASSWORD
         application.save()
@@ -336,8 +358,10 @@ class TestMalformedRequests:
             headers["authorization"] = f"bAsIc {credentials}"
         response = signed_in.post(url, data, headers=headers)
         assert response.status_code == HTTPStatus.BAD_REQUEST
+        # DOT also has a 400 for these requests, for what they leave out.
+        assert response.content == b"Malformed request."
 
-    @pytest.mark.parametrize("credentials", ["", "%%%", "YQ", "\xff", "YTpi"])
+    @pytest.mark.parametrize("credentials", ["", "%%%", "YQ", "YTpi"])
     def test_other_basic_credentials_get_dots_answer(self, client, credentials):
         response = client.post(
             reverse("token"),
@@ -346,6 +370,59 @@ class TestMalformedRequests:
         )
         assert response.status_code == HTTPStatus.BAD_REQUEST
         assert "error" in response.json()
+
+    @pytest.mark.parametrize("view", ["token", "revoke-token"])
+    @pytest.mark.parametrize("where", ["query", "basic", "surrogate", "codec"])
+    def test_not_text(self, client, mcp_app, view, where):
+        url, headers = reverse(view), {}
+        charset = {"surrogate": "unicode_escape", "codec": "base64"}.get(where, "utf-8")
+        if where == "query":
+            url += "?a=%zz"
+        elif where == "basic":
+            headers["authorization"] = "Basic \xff"
+        fields = {"grant_type": "authorization_code", "client_id": "mcp-sql"}
+        fields |= {"code": "\\ud800", "token": "\\ud800"}
+        response = client.generic(
+            "POST",
+            url,
+            encode_multipart(BOUNDARY, fields),
+            content_type=f"{MULTIPART_CONTENT}; charset={charset}",
+            headers=headers,
+        )
+        assert response.status_code == HTTPStatus.BAD_REQUEST
+        assert response.content == b"Malformed request."
+
+    @pytest.mark.parametrize("resource", ["http://[x", "http://a.example http://[x"])
+    def test_resource_that_cannot_be_parsed(self, signed_in, mcp_user, resource):
+        params = {**authorize_params(pkce_pair()[1]), "resource": resource}
+        code, verifier = consent(signed_in, mcp_user)
+        for response in (
+            signed_in.get(reverse("authorize"), params),
+            signed_in.post(reverse("authorize"), {**params, "allow": "1"}),
+            signed_in.post(
+                reverse("token"),
+                {
+                    "grant_type": "authorization_code",
+                    "client_id": "mcp-sql",
+                    "code": code,
+                    "code_verifier": verifier,
+                    "redirect_uri": LOOPBACK,
+                    "resource": resource,
+                },
+            ),
+        ):
+            assert response.status_code == HTTPStatus.BAD_REQUEST
+
+    def test_bad_escape_in_a_silent_authorization(self, client):
+        response = client.get(reverse("authorize") + "?a=%zz&prompt=none")
+        assert response.status_code == HTTPStatus.BAD_REQUEST
+
+    def test_port_that_does_not_exist(self, signed_in):
+        """DOT ignores the port of a loopback address."""
+        params = authorize_params(pkce_pair()[1])
+        params["redirect_uri"] = "http://127.0.0.1:99999"
+        response = signed_in.get(reverse("authorize"), params)
+        assert response.status_code == HTTPStatus.BAD_REQUEST
 
     def test_nul_with_a_consent_page_of_the_projects_own(self, settings, mcp_user):
         """A project may mount a subclass itself, past our `urls.py`."""
@@ -613,8 +690,49 @@ class TestPasswordChange:
         mcp_user.save(update_fields=["first_name"])
         get_user_model().objects.defer("password").get(pk=mcp_user.pk).save()
         get_user_model().objects.create_user("someone-new", password=PASSWORD)
+        mcp_user.save_base(raw=True)  # `loaddata`
         assert self._alive(token)
         assert not MCPAuthRejectionLog.objects.exists()
+
+    @pytest.mark.parametrize("fields", [None, ["password"]])
+    def test_a_receiver_that_saves_the_user_again(
+        self, monkeypatch, mcp_user, token, fields
+    ):
+        """Before ours: a project's `models.py` is imported before our `ready()`."""
+
+        def save_again(instance, **kwargs):
+            if instance.first_name != "Again":
+                instance.first_name = "Again"
+                instance.save(update_fields=["first_name"])
+
+        post_save.connect(save_again, weak=False, sender=type(mcp_user))
+        try:
+            post_save.receivers.insert(0, post_save.receivers.pop())
+            post_save.sender_receivers_cache.clear()
+            mcp_user.set_password(PASSWORD)
+            mcp_user.save(update_fields=fields)
+        finally:
+            post_save.disconnect(save_again, sender=type(mcp_user))
+        assert mcp_user.first_name == "Again"
+        assert not self._alive(token)
+
+    def test_a_subclass_with_a_key_of_its_own(self, mcp_user, mcp_app, token):
+        employee = Employee.objects.create(number=mcp_user.pk, username="employee")
+        own = _token(get_user_model().objects.get(username="employee"), mcp_app)
+        employee.save()
+        assert self._alive(own)
+        employee.set_password(PASSWORD)
+        employee.save()
+        assert not self._alive(own)
+        assert self._alive(token)
+
+    def test_a_user_model_without_a_password_column(self, settings, monkeypatch):
+        settings.AUTH_USER_MODEL = "mcp_sql_testapp.SSOUser"
+        monkeypatch.setattr(signals, "User", SSOUser)
+        user = SSOUser.objects.create(email="sso@example.org")
+        user.save()
+        with _password_unchanged(user, request=None):
+            pass
 
     def test_a_save_that_failed_does_not_count_later(self, mcp_user, token):
         stored = mcp_user.password
@@ -635,6 +753,16 @@ class TestPasswordChange:
         assert self._alive(token)
         assert not MCPAuthRejectionLog.objects.exists()
 
+    def test_the_user_is_deleted_as_well(
+        self, monkeypatch, mcp_user, token, django_capture_on_commit_callbacks
+    ):
+        monkeypatch.undo()
+        with django_capture_on_commit_callbacks(execute=True):
+            mcp_user.set_unusable_password()
+            mcp_user.save()
+            mcp_user.delete()
+        assert not self._alive(token)
+
     def test_a_rolled_back_change_ends_nothing(self, monkeypatch, mcp_user, token):
         scheduled = []
         monkeypatch.setattr(
@@ -644,6 +772,57 @@ class TestPasswordChange:
         mcp_user.save()
         assert scheduled == ["default"]
         assert self._alive(token)
+
+
+class TestConsentDuringAPasswordChange:
+    """Someone else in the user's old session keeps sending the consent form."""
+
+    @staticmethod
+    def _change(user):
+        user = get_user_model().objects.get(pk=user.pk)
+        user.set_password(PASSWORD)
+        user.save()
+
+    def test_changed_after_the_session_was_checked(
+        self, signed_in, mcp_user, monkeypatch
+    ):
+        original = OAuth2Validator.validate_scopes
+
+        def change_first(*args, **kwargs):
+            self._change(mcp_user)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(OAuth2Validator, "validate_scopes", change_first)
+        params = authorize_params(pkce_pair()[1])
+        response = signed_in.post(reverse("authorize"), {**params, "allow": "1"})
+        assert redirect_query(response)["error"] == ["access_denied"]
+        assert not Grant.objects.exists()
+
+    @pytest.mark.django_db(transaction=True)
+    def test_changed_while_the_code_is_saved(self, signed_in, mcp_user, monkeypatch):
+        original = OAuth2Validator.save_authorization_code
+
+        def change():
+            try:
+                self._change(mcp_user)
+            finally:
+                connections.close_all()
+
+        other = Thread(target=change)
+
+        def change_meanwhile(*args, **kwargs):
+            other.start()
+            other.join(timeout=1)  # it waits for us, so this times out
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(
+            OAuth2Validator, "save_authorization_code", change_meanwhile
+        )
+        params = authorize_params(pkce_pair()[1])
+        signed_in.post(reverse("authorize"), {**params, "allow": "1"})
+        other.join(timeout=10)
+        assert not other.is_alive()
+        assert not Grant.objects.exists()
 
 
 def test_logout_with_a_remote_addr_list(

@@ -730,6 +730,9 @@ class TestSurfaceTransportEndToEnd:
         )
         assert json.loads(row.raw_sql) == {"text": "hi"}
         assert row.token_id == str(surface_access_token.pk)
+        application = surface_access_token.application
+        assert row.application_name == application.name
+        assert row.client_redirect == application.redirect_uris != ""
 
     def test_orm_work_through_run_sync(self, client, surface_access_token):
         result = _call(client, surface_access_token.token, "add_widget", {"name": "w"})

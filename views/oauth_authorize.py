@@ -15,7 +15,7 @@ from mcp_sql.conf import ResolutionOutcome
 from mcp_sql.conf import mcp_sql_settings
 from mcp_sql.consts import is_loopback_redirect
 from mcp_sql.consts import is_self_registered_name
-from mcp_sql.decorators import refuse_nul
+from mcp_sql.decorators import refuse_malformed
 from oauth2_provider.scopes import get_scopes_backend
 from oauth2_provider.views import AuthorizationView
 
@@ -129,7 +129,7 @@ class MCPAuthorizationView(AuthorizationView):
             status=400,
         )
 
-    @method_decorator(refuse_nul)
+    @method_decorator(refuse_malformed)
     def dispatch(self, request, *args, **kwargs):
         # Always show the consent page. DOT skips it when `approval_prompt` is
         # "auto" (this query parameter, or the consumer's

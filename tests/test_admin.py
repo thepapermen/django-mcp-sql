@@ -39,6 +39,19 @@ class TestReadOnlyAdmins:
         assert ma.has_change_permission(request) is False
         assert ma.has_delete_permission(request) is False
 
+    def test_queries_of_one_client(self, admin_client):
+        for name in ("mcp-sql-one", "mcp-sql-two"):
+            MCPQueryLog.objects.create(
+                user=UserFactory(),
+                raw_sql="SELECT 1",
+                started_at=timezone.now(),
+                application_name=name,
+            )
+        url = reverse("admin:mcp_sql_mcpquerylog_changelist")
+        page = admin_client.get(url, {"q": "sql-one"}).content.decode()
+        assert "mcp-sql-one" in page
+        assert "mcp-sql-two" not in page
+
 
 @pytest.mark.django_db
 class TestUsageSummaryView:

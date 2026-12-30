@@ -26,8 +26,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   from before it have NULL. A client that registers itself with a name gets it at the end
   of its id, `mcp-sql-<22 characters>.claude-code`: lower case, letters, digits and `-`, at
   most 32 characters, only when the name is ASCII. **The name is what the client says, not
-  proof of who it is**; only the part before the `.` identifies it. If you go back to an
-  older version, clients with a name are refused there and must register again.
+  proof of who it is**; the part before the `.` identifies the registration, and any
+  program can use the id of another. An older version refuses clients with a name: after
+  going back to one they must register again, and while old processes still run next to
+  new ones, such a client may fail.
 - **The consent page shows which client asks and where the access will be sent.** If you
   override `mcp_sql/authorize.html`, add `{{ client_label }}` and
   `{{ client_destination }}` to your template, or your users will not see them.
@@ -43,6 +45,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   `MCPAuthRejectionLog`. A login that upgrades the stored password hash counts as a change,
   so expect one reconnect per user after you change the hasher or a Django release raises
   its iterations. Not noticed: `QuerySet.update()`, `bulk_update()`, `loaddata` and raw SQL.
+  Saving a user costs one more query, unless `update_fields` leaves the password out.
+- **Breaking, if you call these**: a tool of yours finds the client's redirect in
+  `ctx.client.redirect` (it was `ctx.client_redirect`), and `executor.run_query()` takes
+  `client=AuditedClient(...)` instead of `client_redirect=`.
 - **`/o/token/` refuses the device-code grant**, for every OAuth client in the project. The
   package never offered it; if you use django-oauth-toolkit's device sign-in for clients of
   your own, give them a token URL of their own.
@@ -106,8 +112,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   client whose addresses are longer than 1,024 characters: those left no row (see below).
 - **`/o/token/` told anyone whether a user's password is right**, without signing in and
   past your login protection: with `grant_type=password`, a right and a wrong password got
-  different answers. No token was issued. 0.2.0b1 and earlier are affected. MCP clients
-  now get the same answer for both; password clients of your own work as before.
+  different answers. No token was issued. 0.2.0b1 and earlier are affected. Every client
+  now gets the same answer for both, except password clients of your own, which work as
+  before.
 - **A client could hide its calls from the audit log** by registering more than 1,024
   characters of addresses: its rows did not fit, and queries ran without one. The text is
   cut now.
@@ -117,7 +124,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   endpoint takes only `POST` now.
 - Malformed requests to `/o/authorize/`, `/o/token/`, `/o/revoke_token/` and `/o/register`
   that ended in a 500, most of them possible without signing in, now get a 400: a NUL
-  character, deeply nested or non-UTF-8 JSON, wrong types.
+  character, a bad `%` escape, text that is not Unicode, a `resource` that cannot be
+  parsed, deeply nested JSON, wrong types.
 - Only `S256` PKCE is accepted, as the discovery document says. `plain` was accepted too.
 - A "prefix" cloud client no longer accepts a backslash in the path of its redirect.
 - **A query could list the names of every table, view, column, type and role in the
