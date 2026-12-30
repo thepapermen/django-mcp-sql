@@ -49,6 +49,7 @@ from mcp_sql.executor import _cap_rows
 from mcp_sql.executor import _classify_db_error
 from mcp_sql.executor import run_query
 from mcp_sql.models import MCPQueryLog
+from mcp_sql.parser import QueryRejectedError
 from mcp_sql.schemas import OutcomeReason
 from mcp_sql.tests.factories import UserFactory
 
@@ -272,6 +273,34 @@ class TestExecutorParserRejectAudit:
         assert log.row_count is None
         assert log.user == user
 
+    @pytest.mark.parametrize(
+        "step",
+        [
+            "executor.parse_and_validate",
+            "executor.render_checked",
+            "parser.postgast.parse",
+        ],
+    )
+    def test_unexpected_parser_error_is_audited_and_raised(
+        self, step, monkeypatch, caplog
+    ):
+        _stub_readonly_connections(monkeypatch)
+        bug = MagicMock(side_effect=RecursionError("too deep"))
+        monkeypatch.setattr(f"mcp_sql.{step}", bug)
+        sql = "SELECT id FROM auth_permission"
+
+        with pytest.raises(RecursionError, match="too deep"):
+            run_query(user=UserFactory(), profile=_DEFAULT_PROFILE, raw_sql=sql)
+
+        log = MCPQueryLog.objects.get()
+        assert log.decision == MCPQueryLog.DECISION_REJECTED
+        assert log.rejection_reason == OutcomeReason.PARSE_ERROR
+        assert (log.raw_sql, log.error) == (
+            sql,
+            "Unexpected error: RecursionError('too deep')",
+        )
+        assert caplog.records[-1].exc_info[0] is RecursionError
+
     def test_disallowed_table_writes_rejected_audit(self, settings):
         user = UserFactory()
 
@@ -316,21 +345,12 @@ class TestExecutorParserRejectAudit:
         assert result.rejection_reason == OutcomeReason.PARSE_ERROR.value
         assert result.error  # parser detail surfaces
 
-    def test_serialization_recursion_error_writes_rejected_audit(
-        self, settings, monkeypatch
-    ):
-        # A parseable-but-pathologically-deep AST can clear the parser yet
-        # overflow while it is written back with its LIMIT
-        # (`parser.render_checked`). It must still be audited as PARSE_ERROR,
-        # not escape as an unaudited 500. Triggering real recursion here is
-        # impractical (parse overflows first), so we mock `inject_limit` to
-        # raise directly.
+    def test_refusal_while_wrapping_writes_rejected_audit(self, settings, monkeypatch):
         user = UserFactory()
-
-        def boom(*args, **kwargs):
-            raise RecursionError
-
-        monkeypatch.setattr("mcp_sql.parser.inject_limit", boom)
+        refusal = QueryRejectedError(OutcomeReason.PARSE_ERROR, "cannot be wrapped")
+        monkeypatch.setattr(
+            "mcp_sql.executor.render_checked", MagicMock(side_effect=refusal)
+        )
 
         with patch("mcp_sql.executor.connections") as mock_conns:
             mock_conns.databases = {"default": {}, "mcp_readonly": {}}

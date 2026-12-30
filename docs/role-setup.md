@@ -442,7 +442,7 @@ The package is operational end to end. The capabilities:
   ships `mcp_readonly_role`), audit tables (`mcp_sql_mcpquerylog`,
   `mcp_sql_mcpauthrejectionlog`), grants reconcile/check tooling, the
   column-add lint command, the smoke command, the `mcp_readonly` DB alias.
-- **Parser + executor**: sqlglot AST parser with the full reject vocabulary,
+- **Parser + executor**: PostgreSQL's own grammar with the full reject vocabulary,
   the `run_query` executor with LIMIT-N+1 truncation and per-cell byte caps,
   an audit write on every code path, `mcp_sql_smoke --run-query`.
 - **OAuth + transport**: issuance at `/o/authorize/` + `/o/token/`, RFC 7591

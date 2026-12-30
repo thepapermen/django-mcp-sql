@@ -22,6 +22,7 @@ from mcp_sql.conf import Profile
 from mcp_sql.conf import mcp_sql_config
 from mcp_sql.conf import mcp_sql_settings
 from mcp_sql.grants import GrantsReconcileError
+from mcp_sql.grants import declared_columns
 from mcp_sql.grants import declared_tables
 from mcp_sql.grants import readable_columns
 from mcp_sql.grants import restricted_tables
@@ -100,16 +101,15 @@ def run_query(  # noqa: PLR0911, PLR0913, PLR0915 — linear audited pipeline by
 
     cfg = mcp_sql_config()
     limits = cfg["LIMITS"]
-    ban_select_star = cfg["BAN_SELECT_STAR"]
-    allowed = set(declared_tables(profile).values())
-
     try:
         parsed = parse_and_validate(
             raw_sql,
-            allowed_tables=allowed,
-            ban_select_star=ban_select_star,
+            allowed_tables=set(declared_tables(profile).values()),
+            ban_select_star=cfg["BAN_SELECT_STAR"],
+            table_columns=declared_columns(profile),
         )
-    except QueryRejectedError as exc:
+        sql_limit = extract_limit(parsed.ast)
+    except Exception as exc:  # noqa: BLE001 — audited, then raised if unexpected
         return _reject(
             exc,
             user=user,
@@ -125,7 +125,6 @@ def run_query(  # noqa: PLR0911, PLR0913, PLR0915 — linear audited pipeline by
     # to DEFAULT_LIMIT when neither caller-supplied source is set.
     # `limit=0` is the "metadata only" short-circuit; see `docs/architecture.md`
     # "Watch out: limit=0 is a valid metadata-only request".
-    sql_limit = extract_limit(parsed.ast)
     explicit_limits = [n for n in (limit, sql_limit) if n is not None]
     min_explicit_limit = (
         min(explicit_limits) if explicit_limits else limits["DEFAULT_LIMIT"]
@@ -150,15 +149,9 @@ def run_query(  # noqa: PLR0911, PLR0913, PLR0915 — linear audited pipeline by
             client_redirect=client_redirect,
         )
         return QueryResult(row_count=0, duration_ms=0)
-    # What runs is sqlglot's rewriting of the query, so that is checked too.
     try:
-        wrapped_sql = render_checked(
-            parsed.ast,
-            effective_limit + 1,
-            allowed_tables=allowed,
-            ban_select_star=ban_select_star,
-        )
-    except QueryRejectedError as exc:
+        wrapped_sql = render_checked(parsed, effective_limit + 1)
+    except Exception as exc:  # noqa: BLE001 — audited, then raised if unexpected
         return _reject(
             exc,
             user=user,
@@ -326,7 +319,7 @@ def run_query(  # noqa: PLR0911, PLR0913, PLR0915 — linear audited pipeline by
 
 
 def _reject(  # noqa: PLR0913
-    exc: QueryRejectedError,
+    exc: Exception,
     *,
     user: "AbstractBaseUser",
     profile: Profile,
@@ -337,24 +330,32 @@ def _reject(  # noqa: PLR0913
     client_ip: str | None,
     client_redirect: str,
 ) -> QueryResult:
-    """Audit + structure a query the parser refused."""
+    """Audit + structure a query the parser refused. Any other error up to there is
+    a bug or a settings mistake: logged and audited too, then raised."""
+    if isinstance(exc, QueryRejectedError):
+        reason, error = exc.reason, exc.detail
+    else:
+        reason, error = OutcomeReason.PARSE_ERROR, f"Unexpected error: {exc!r}"
+        logger.error("MCP query failed before it ran", exc_info=exc)
     _audit_safely(
         user=user,
         profile=profile.name,
         token_id=token_id,
         decision=MCPQueryLog.DECISION_REJECTED,
-        rejection_reason=exc.reason,
+        rejection_reason=reason,
         raw_sql=raw_sql,
         normalized_sql=normalized_sql,
         started_at=started_at,
         client_ip=client_ip,
         client_redirect=client_redirect,
-        error=exc.detail,
+        error=error,
     )
+    if not isinstance(exc, QueryRejectedError):
+        raise exc
     return QueryResult(
-        rejection_reason=exc.reason,
-        hint=HINTS.get(exc.reason, ""),
-        error=exc.detail,
+        rejection_reason=reason,
+        hint=HINTS.get(reason, ""),
+        error=error,
     )
 
 

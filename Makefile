@@ -77,7 +77,7 @@ test-install: ## Build the wheel, install into a fresh venv, run import smoke (e
 	$$VENV_PY -c 'from mcp_sql.consts import is_mcp_application_name'; \
 	$$VENV_PY -c 'from mcp_sql.schemas import OutcomeReason, QueryResult, HINTS, AuthRejectionReason'; \
 	$$VENV_PY -c 'from mcp_sql.validation import validate_mcp_sql_settings, McpSqlSettings, McpSqlLimits'; \
-	$$VENV_PY -c 'from mcp_sql.parser import parse_and_validate, inject_limit, extract_limit, QueryRejectedError'; \
+	$$VENV_PY -c 'from mcp_sql.parser import parse_and_validate, render_checked, extract_limit, QueryRejectedError'; \
 	$$VENV_PY -c 'from mcp_sql.session import enter_readonly_session, session_drift, EXPECTED_SESSION_GUCS'; \
 	echo "--- Package data ships ---"; \
 	$$VENV_PY -c 'import importlib.resources as r; assert (r.files("mcp_sql") / "py.typed").is_file(), "py.typed missing (PEP 561 marker not shipped)"'; \

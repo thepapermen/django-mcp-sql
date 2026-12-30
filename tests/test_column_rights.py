@@ -7,7 +7,6 @@ in what comes back. `SealedWidget` is the restricted table; its `secret` field
 is the column `Secret Value`.
 """
 
-import contextlib
 import io
 from unittest.mock import MagicMock
 
@@ -63,26 +62,6 @@ def use(settings):
 @pytest.fixture
 def sealed(db):
     return SealedWidget.objects.create(name="n", label="visible", secret=SECRET)
-
-
-@pytest.fixture
-def readonly_alias(monkeypatch):
-    """Point the read alias of the executor and the smoke command at the test
-    connection. Each read transaction is a savepoint that rolls back, which
-    undoes SET LOCAL ROLE before the audit row is written."""
-
-    @contextlib.contextmanager
-    def atomic(using):
-        with transaction.atomic():
-            yield
-            transaction.set_rollback(True)
-
-    alias = MagicMock(alias="mcp_readonly", cursor=connection.cursor)
-    conns = MagicMock(databases={"mcp_readonly": {}})
-    conns.__getitem__.return_value = alias
-    for module in ("executor", "management.commands.mcp_sql_smoke"):
-        monkeypatch.setattr(f"mcp_sql.{module}.connections", conns)
-        monkeypatch.setattr(f"mcp_sql.{module}.transaction", MagicMock(atomic=atomic))
 
 
 @pytest.fixture
@@ -586,6 +565,8 @@ class TestFailClosed:
         execute(f"GRANT USAGE ON SCHEMA other TO {ROLE}")
         execute(f"GRANT SELECT ON other.{TABLE} TO {ROLE}")
         result = self._run(profile, f"SELECT {SECRET_COL} FROM other.{TABLE}")
+        assert result.rejection_reason == OutcomeReason.DISALLOWED_TABLE
+        result = self._run(profile, f"SELECT label FROM {TABLE}")
         assert result.rejection_reason == OutcomeReason.MISCONFIGURED
 
     def test_same_named_table_the_role_cannot_reach_is_ignored(
@@ -662,17 +643,15 @@ class TestFailClosed:
         assert "permission denied" in result.error
         assert result.hint == HINTS[OutcomeReason.EXECUTION_ERROR]
 
-    def test_string_that_becomes_sql_is_not_run(self, use, sealed, readonly_alias):
-        """sqlglot writes this argument back without its quotes."""
+    def test_sql_in_a_string_is_not_run(self, use, sealed, readonly_alias):
         profile = use(WIDGET)
         apply()
         payload = f"now()), (SELECT max({SECRET_COL}) FROM {TABLE}) --"
         result = self._run(
             profile, f"SELECT DATE_BIN('1 day', now(), '{payload}') FROM {WIDGET_TABLE}"
         )
-        assert result.rejection_reason == OutcomeReason.DISALLOWED_TABLE
-        row = MCPQueryLog.objects.get()
-        assert row.decision == MCPQueryLog.DECISION_REJECTED
+        assert result.rejection_reason == OutcomeReason.EXECUTION_ERROR
+        assert "invalid input syntax for type timestamp" in result.error
 
     def test_sql_text_in_attribute_notation_is_not_run(
         self, use, sealed, readonly_alias

@@ -61,8 +61,8 @@ Operational runbooks: `docs/role-setup.md` (DB role + grants) and
 | `management/commands/mcp_sql_smoke.py` | Smoke check, two modes. Default: role/grants contract — opens `mcp_readonly`, enters the read-only session, verifies guard GUCs, runs the executor's column rights check, asserts the audit table is unreadable, asserts a write is rejected. `--run-query "<sql>"`: drives the executor end-to-end (parser → LIMIT N+1 → readonly tx → row caps → audit). |
 | `schemas.py` | `QueryResult` dataclass + `OutcomeReason` short-code vocabulary + `HINTS` map (agent-facing text per reason + truncation hint). Reused by the MCP transport layer. |
 | `fencing.py` | `fence_query_result(payload)` — wraps `run_query`'s untrusted, DB-sourced fields (`rows`, and `error` when set) in a per-response random-UUID `<untrusted-data-…>` XML fence plus a `data_handling` instruction, so injected DB content (email subjects, contact names, comments, …) can't forge the boundary and be read as agent instructions. Pure-Python / Django-free (travels with the package); called from the `run_query` tool closure in `views/mcp_endpoint.py`. |
-| `parser.py` | `parse_and_validate(raw_sql, *, allowed_tables, ban_select_star=True) -> ParsedQuery` and `render_checked(ast, limit, ...) -> str`, which writes the SQL to execute (LIMIT injected by `inject_limit`) and runs every check on that exact text. sqlglot-backed AST validators: single statement (trailing `;` and comments are stripped), SELECT-shaped root, no `SELECT *` (nor whole-row forms such as `t.to_jsonb`), no writeable CTE, no SELECT INTO/RETURNING, no OFFSET / FETCH / FOR UPDATE / FOR SHARE, no set-returning / table functions in the projection (`generate_series` / `unnest` via the `exp.GenerateSeries` / `exp.UDTF` base classes, the json/regexp expanders via the `DENIED_SRF_FUNCTIONS` name set — both escape the empty-name FROM-Table guard; not exhaustive of every PG SRF, the `statement_timeout` + LIMIT backstop covers anything unlisted), scope-aware table whitelist (a CTE name only masks a table reference when that CTE is **in scope** for it — `_resolves_to_cte`; a flat global CTE-name set let an inner CTE shadow an outer-scope real table), system-schema reject (`pg_*` / `information_schema`), function deny-list (exact: `copy`, `current_setting`, `set_config`, the functions that run SQL text given to them such as `ts_stat` and `crosstab`; prefix: `dblink_*`, `lo_*`, `pg_*`, `has_*`, `crosstab_*`; also when called as `(value).name`). Raises `QueryRejectedError(reason, detail)`. |
-| `executor.py` | `run_query(*, user, profile, raw_sql, limit=None, token_id="", client_ip=None, client_redirect="") -> QueryResult`. Pipeline: parse → extract user's SQL `LIMIT N` → resolve effective cap as `min(kwarg, sql_LIMIT, HARD_LIMIT)` defaulting to `DEFAULT_LIMIT` (`limit=0` short-circuits without touching DB) → inject `LIMIT N+1` and check the rewritten SQL again (`parser.render_checked`: some sqlglot functions write a string argument back unquoted, so the text that runs must pass the same checks as the caller's) → open `mcp_readonly` tx → `enter_readonly_session` → check column rights (profiles with column rules only) → execute → per-cell + total byte caps → write one `MCPQueryLog` row → return. Every code path (parser reject, executor error, timeout, success, `limit=0` short-circuit, `ExecutorMisconfiguredError`) writes exactly one audit row. The audit row carries `raw_sql`, `normalized_sql`, `wrapped_sql`, `row_count`, `result_bytes`, `duration_ms`, `decision`, and `rejection_reason` — never the actual row contents (privacy / retention concern on a CRM with shipper PII). |
+| `parser.py` | `parse_and_validate(raw_sql, *, allowed_tables, ban_select_star=True, table_columns=None) -> ParsedQuery` runs every check on the tree of PostgreSQL's own grammar (see "The SQL parser"): one statement, a SELECT-shaped root, no writeable or recursive CTE, no SELECT INTO, OFFSET, `WITH TIES` or locking clause, no function in FROM, only whitelisted tables (schema and name; a CTE hides a table only where it is in scope), no system schema, no denied function (exact names, prefixes, `crosstab<N>`, set-returning ones; also written `x.name` or `(x).name`), no `SELECT *` or whole row. `render_checked(parsed, limit) -> str` is the text to run. Raises `QueryRejectedError(reason, detail)`. |
+| `executor.py` | `run_query(*, user, profile, raw_sql, limit=None, token_id="", client_ip=None, client_redirect="") -> QueryResult`. Pipeline: parse → extract user's SQL `LIMIT N` → resolve effective cap as `min(kwarg, sql_LIMIT, HARD_LIMIT)` defaulting to `DEFAULT_LIMIT` (`limit=0` short-circuits without touching DB) → wrap the query with `LIMIT N+1` (`parser.render_checked`) → open `mcp_readonly` tx → `enter_readonly_session` → check column rights (profiles with column rules only) → execute → per-cell + total byte caps → write one `MCPQueryLog` row → return. Every code path (parser reject, executor error, timeout, success, `limit=0` short-circuit, `ExecutorMisconfiguredError`) writes exactly one audit row. The audit row carries `raw_sql`, `normalized_sql`, `wrapped_sql`, `row_count`, `result_bytes`, `duration_ms`, `decision`, and `rejection_reason` — never the actual row contents (privacy / retention concern on a CRM with shipper PII). |
 | `observability.py` | `record_query_volume(*, user_id, decision, user_label="")` — per-(user, decision, window) fixed-window cache counters (mirrors `throttle`'s `cache.add`+`incr` primitive), called from `executor._audit_safely` on every audited row. Emits ONE `logger.error` (Sentry event) at each crossing of `MCP_SQL["VOLUME_ALERT_THRESHOLDS"][decision][window]` (hour + day, allowed + rejected). ALERTS, never blocks; fail-open on cache trouble. The alert names the user (pk + `get_username()`); it never logs SQL. |
 | `oauth.py` | `MCPOAuth2Validator` — rejects any client_id that isn't the `mcp-sql` Application and any scope set that isn't `{"mcp:sql"}` or one tool surface's scope. Also issues, rotates, caps and refuses refresh tokens (see "Token lifetime"). |
 | `auth.py` | `MCPOAuth2Authentication` — DRF auth class subclassing DOT's `OAuth2Authentication` with per-request re-validation of `is_active`, `is_mfa_enabled`, and an unambiguous single-profile assignment via `resolve_profile` (binds `request.mcp_profile`; a revoked assignment, ambiguity, or removed MFA device invalidates outstanding tokens immediately, without waiting for the 6h hard cap). The view layers `@permission_classes([IsAuthenticated])` on top of this so the package's "you must be authenticated" contract is self-contained — anonymous fall-through is rejected by the view's own decorator, never by the consumer's `REST_FRAMEWORK["DEFAULT_PERMISSION_CLASSES"]` (stock DRF defaults to `AllowAny`, which would silently let probes reach the bridge and break OAuth bootstrap). **Mounted only on `/mcp/sql/`**; never added to `REST_FRAMEWORK["DEFAULT_AUTHENTICATION_CLASSES"]`. |
@@ -219,6 +219,98 @@ are out of scope for this subsystem. The DB-role and per-statement guards
 (`VOLUME_ALERT_THRESHOLDS`) are the only enforcement/alerting layers — and
 the tripwire alerts, it does not block. Revisit only if abuse patterns appear.
 
+## The SQL parser
+
+`parser.py` reads SQL with [postgast](https://github.com/eddieland/postgast), a
+binding of [libpg_query](https://github.com/pganalyze/libpg_query): PostgreSQL
+18's own scanner and grammar, compiled as a C library. The gate decides on
+PostgreSQL's reading of the query, not on another project's.
+
+- **The query is never rewritten.** What runs is the agent's text as written,
+  inside `SELECT * FROM (…) AS mcp_sql_query LIMIT n`. That text is parsed again
+  and must give exactly this wrapper around the checked tree.
+- **String literals end where the parser ended them.** Every read transaction
+  sets `standard_conforming_strings = on`. Off, the server would read `\'` as a
+  quote inside the string and run what follows as SQL.
+- **`x.name` can be a call.** PostgreSQL reads it as `name(x)` when `x` has no
+  column `name`. A denied name is let through only if `x` surely has that column
+  (every FROM item called `x`, anywhere in the query, has it, going by the query
+  itself and the model's fields), or if the function cannot take `x` as its only
+  argument (`version`, `has_*`).
+- **`(x).name` always counts as that call**, so a denied name is refused there even
+  if `x` is a row that has the column. The reason: `x` may also be a column, with
+  text that the query chose, and then the function gets that text. To rule this out,
+  the gate would have to know every place a column can come from; in review, two
+  missed ones (a column behind `(r).*`, with `BAN_SELECT_STAR` off, and `column1` of
+  a bare `VALUES`) each let a query run `current_setting`. `x.name` can only pass a whole row: write that where
+  `x` is a table or subquery. For a composite column there is no other form.
+- **An unqualified table counts as the one in `public`.** With a `db_table` in
+  another schema (`analytics"."widget`), queries must name the schema. With tables
+  found through a `search_path`, only the unqualified name is accepted. The gate does
+  not set `search_path`: by PostgreSQL's default, a table in a schema named like the
+  read role would come before the one in `public`, so create no such schema.
+- **Very deep queries are refused** by libpg_query's own check, which depends on the
+  thread's stack: `1+1+…` may have about 5,000 terms at 8 MiB and 2,000 at 1 MiB.
+  protobuf's limit of 100 messages would stop a chain of about 45 operators. Only
+  when a query hits it, the module lifts it through a private protobuf call, parses
+  again and restores it. The call works on the whole process: in that moment, other
+  protobuf data decoded in another thread is not protected either. Where the call is
+  missing (Alpine, whose protobuf is pure Python; or a later release), such queries
+  are refused too. All get a `parse_error` that asks for a simpler query. Lifted, deep input can crash protobuf in threads with a small
+  stack: before 7.34 at 1 MiB, hence the floor; since then below about 192 KiB.
+- **More than 255 operator characters in a row are refused**, before parsing, also in a
+  comment or string (a long `-----` line). PostgreSQL's scanner reads the rest of
+  such a run again at each comment or sign in it: 1 MiB of `/**/` would take minutes
+  here, and again on the server, where `statement_timeout` does not interrupt it.
+- **Other server versions read a few texts differently.** A newer one may know
+  syntax the gate refuses; PostgreSQL 14 reads `1_000` as `1 AS _000`.
+- **UTF-8 databases are assumed.** Another encoding cuts names longer than 63 bytes
+  at another place, so such a name may mean another table; the role's grants still
+  apply.
+
+Why postgast 0.5, and not:
+
+- **sqlglot** (used up to 0.2.0b1) is its own parser for many dialects, and writes
+  the query back from its tree. It changed the meaning of some valid queries, could
+  turn a string into SQL, and each gap needed a rule of its own.
+- **pglast** wraps the same library, but builds its tree with recursive code that
+  crashes the process on a long expression (`1+1+…`, well within the size
+  cap), and is GPL-3.0-or-later. postgast is BSD-2-Clause.
+- **PostgreSQL itself** gives no parse tree to a client.
+
+### Why postgast is pinned to one version
+
+`postgast==0.5.0`, not a range, as a precaution against a supply-chain attack:
+
+- **What a bad release could do.** postgast loads a compiled library into the
+  server process. Malicious code there has everything the app has: its secrets and
+  its main database connection, not only the read-only one. It is also the part that
+  decides which SQL is allowed.
+- **Why it is a risk here.** postgast is young (first release in February 2026), one
+  person publishes it, and its files carry no build attestations, so nothing on PyPI
+  proves that they were built from the public source. With a range, a release from a
+  hijacked account would be installed at the next deploy, unseen.
+
+0.5.0 was audited in December 2026:
+
+- Its Python code is that of the tag `v0.5.0`, and uses no network, no other
+  processes and no environment variables.
+- Its C source is libpg_query 18.1.0 as pganalyze published it. Both x86_64 Linux
+  libraries, rebuilt from that source, came out byte for byte the same.
+- The arm Linux, macOS and Windows libraries were **not** rebuilt. The arm Linux and
+  macOS ones import nothing for network, processes or opening files, and hold no
+  function that the source does not explain. The Windows ones link only to
+  `KERNEL32`; nothing more was checked there.
+
+The price: a fix in postgast reaches you only through a release of this package.
+Before raising the pin, repeat the audit: compare the wheel with the tag, the C source
+with pganalyze's, and rebuild the library.
+
+The pin does not cover everything. It names a version, not the files: for those,
+install from a lock file with hashes (`uv.lock`, or `pip install --require-hashes`).
+`protobuf`, which also runs native code, keeps a range, because other packages need it
+too.
+
 ## Whitelist contract
 
 Each profile's `MCP_SQL["PROFILES"][<name>]["ALLOWED_MODELS"]` is the
@@ -275,7 +367,7 @@ column rule on a table whose `db_table` contains a double quote (the
 **PostgreSQL enforces it.** `mcp_sql_grants --apply` issues
 `GRANT SELECT (col, ...)`, so `t.*`, whole-row references, `to_jsonb(t)`,
 `WHERE secret ...`, joins and functions that run SQL text are all denied by the
-database. The parser does not look at column names. When a table changes from
+database. The parser uses column names only to tell a column from a call. When a table changes from
 whole to restricted, the table right is revoked first, in the same transaction:
 while a role holds SELECT on the table, column rights change nothing. The
 apply then re-reads the rights and rolls back if any table still differs, for
@@ -675,6 +767,8 @@ The load-bearing invariants and footguns, grouped by layer:
   and sequences: a function can still write to temporary tables that already
   exist, send a `NOTIFY`, act outside the transaction (e.g. through `dblink`)
   and, before PostgreSQL 16, write large objects.
+- **`standard_conforming_strings` is set to `on` in the same place**; see
+  "The SQL parser".
 - **Only `SET LOCAL`, never bare `SET`.** Library-wide invariant: every SQL
   `SET` issued by `mcp_sql` code (runtime read path AND bootstrap script)
   uses `SET LOCAL` inside an explicit transaction. Deployments commonly
@@ -735,21 +829,19 @@ The load-bearing invariants and footguns, grouped by layer:
 
 - **Parser-check ordering matters for audit fidelity.** Security-relevant
   reasons fire before ergonomic ones so the audit row names the actual
-  problem: WRITEABLE_CTE catches `WITH a AS (DELETE ... RETURNING ...)`
-  before any RETURNING-aware logic would (it cannot anyway —
-  `exp.Returning` only appears under write nodes, which NON_SELECT_ROOT
-  rejects at the top level); SYSTEM_SCHEMA before SELECT_STAR so
+  problem: SYSTEM_SCHEMA before SELECT_STAR, so
   `SELECT * FROM pg_class` attributes to the catalog. Reorder with care —
   `test_parser.TestCheckOrdering` pins the contract.
+- **An unexpected error in the parser is audited, logged and raised.** `run_query`
+  records it as `parse_error` with `Unexpected error: …`, logs the traceback at
+  ERROR, and raises it: a bug must neither run the query nor pass unnoticed.
 - **Row cap is most-restrictive-wins across three sources.** `run_query`'s
   effective row cap is `min(tool_kwarg, sql_LIMIT_N, HARD_LIMIT)`, falling
   back to `DEFAULT_LIMIT` when neither tool kwarg nor SQL LIMIT is set.
-  `parser.extract_limit` reads what the user wrote in SQL so the executor
-  can honor a small `LIMIT N`; `parser.inject_limit` then clobbers with
-  `clamped+1` for the N+1 truncation-detection trick. Without
-  most-restrictive, the executor would silently *raise* a user's `LIMIT 3`
-  to `LIMIT 10+1` and return 10 rows + `truncated=True` — confusing the
-  caller about both the row count and the truncation reason.
+  `parser.extract_limit` reads the query's own `LIMIT N`, so that it can exceed
+  `DEFAULT_LIMIT` (up to `HARD_LIMIT`); `parser.render_checked` wraps the query with
+  `clamped+1`, to see whether there was a row more. The query keeps its own LIMIT
+  inside the wrapper, so nothing can raise it.
   `test_executor.TestExecutorLimitClamp` pins each ordering combination.
 - **Truncation has two axes, one flag — but row-count truncation only
   fires when the SERVER capped.** Byte truncation (`BYTES_LIMIT`) always
@@ -770,14 +862,12 @@ The load-bearing invariants and footguns, grouped by layer:
   Decimal, datetime, UUID, bytes all become JSON-storable strings before
   they hit `QueryResult.rows`. Byte accounting uses `json.dumps(default=str)`
   to mirror this.
-- **Pagination is intentionally absent.** OFFSET, FETCH FIRST/NEXT, and any
+- **Pagination is intentionally absent.** OFFSET and any
   cursor/fetch_next/stream tool would push the agent toward unstable
   pagination. The truncation hint steers toward keyset pagination
   (`WHERE id > <last_seen_id> ORDER BY id LIMIT N`) or aggregation.
-  `_check_no_offset` / `_check_no_fetch` reject both at parser layer;
-  `_check_no_locking_reads` rejects `FOR UPDATE` / `FOR SHARE` (the role
-  has no DML grants anyway, but parser-layer reject yields a clearer audit
-  reason than `EXECUTION_ERROR`).
+  The parser refuses OFFSET, and `FOR UPDATE` / `FOR SHARE` for a clearer audit
+  reason than the server's error. `FETCH FIRST n ROWS ONLY` is `LIMIT n`.
 - **`limit=0` is a valid "metadata only" request, not a footgun.** The
   executor short-circuits without touching the DB: zero-row `QueryResult`,
   audit row with `decision='allowed'`, `wrapped_sql=''`, `duration_ms=0`,
@@ -914,7 +1004,7 @@ The load-bearing invariants and footguns, grouped by layer:
   the cap rejects). Tune either knob without touching the other:
   `MCP_REQUEST_BODY_MAX_BYTES` (`auth.py`) and `OAUTH_REQUEST_BODY_MAX_BYTES`
   (`decorators.py`). Note the `/mcp/sql/` cap doubles as the only bound on
-  parser *input* size — sqlglot parses in-worker, before the DB
+  parser *input* size — SQL is parsed in-worker, before the DB
   `statement_timeout` — so it is the knob to revisit if adversarial large
   queries ever warrant a parse-time guard.
 - **CSRF is exempt; CORS is default-deny.** Bearer-token auth, not

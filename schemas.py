@@ -169,7 +169,7 @@ HINTS: dict[str, str] = {
         "Result truncated. Prefer aggregation (COUNT/GROUP BY/MAX/MIN) over "
         "pagination. For genuine result-set walking, use keyset pagination in "
         "your SQL: WHERE id > <last_seen_id> ORDER BY id LIMIT N. There is no "
-        "OFFSET / FETCH / cursor / fetch_next; those are intentionally absent."
+        "OFFSET / cursor / fetch_next; those are intentionally absent."
     ),
 }
 

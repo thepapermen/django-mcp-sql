@@ -17,8 +17,10 @@ package's standalone settings (`mcp_sql.tests.settings`) the list is
 absent and no consumer patching happens.
 """
 
+import contextlib
 import secrets
 from datetime import timedelta
+from unittest.mock import MagicMock
 
 # Import the package urlconf NOW, under the suite's base settings: it builds
 # the tool-surface routes from settings once, at import, and a lazy first
@@ -30,6 +32,8 @@ import pytest
 from django.conf import settings as django_settings
 from django.contrib.auth.models import Permission
 from django.core.cache import cache
+from django.db import connection
+from django.db import transaction
 from django.utils import timezone
 
 
@@ -53,6 +57,26 @@ def _patch_consumer_mfa(monkeypatch):
     """
     for target in getattr(django_settings, "MCP_SQL_TEST_MFA_PATCH_TARGETS", []):
         monkeypatch.setattr(target, _mfa_checker_truthy)
+
+
+@pytest.fixture
+def readonly_alias(monkeypatch):
+    """Point the read alias of the executor and the smoke command at the test
+    connection. Each read transaction is a savepoint that rolls back, which
+    undoes SET LOCAL ROLE before the audit row is written."""
+
+    @contextlib.contextmanager
+    def atomic(using):
+        with transaction.atomic():
+            yield
+            transaction.set_rollback(True)
+
+    alias = MagicMock(alias="mcp_readonly", cursor=connection.cursor)
+    conns = MagicMock(databases={"mcp_readonly": {}})
+    conns.__getitem__.return_value = alias
+    for module in ("executor", "management.commands.mcp_sql_smoke"):
+        monkeypatch.setattr(f"mcp_sql.{module}.connections", conns)
+        monkeypatch.setattr(f"mcp_sql.{module}.transaction", MagicMock(atomic=atomic))
 
 
 @pytest.fixture
