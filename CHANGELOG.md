@@ -13,7 +13,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   measures per user, `"rows"` (500 an hour, 1,500 a day) and `"bytes"` (128 KiB an hour,
   384 KiB a day). Alert only. If your users read long texts, or your `LIMITS` are higher
   than those in the README, raise them, or a few normal queries will alert. Alerts need
-  Redis or Memcached as the cache.
+  Redis or Memcached as the cache. 500 rows are 50 queries of 10 rows, but only five of
+  100 rows: if your users often ask for `LIMIT 100`, raise `"rows"`.
 - **An alert on tool-surface calls, on by default**: `"tool_calls"` in the same setting,
   100 an hour and 300 a day per user, over all surfaces. It also counts calls that
   `CALL_LIMIT` refused. Alert only; what a tool returns is not measured.
@@ -28,7 +29,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   default instead of being off**. To turn one off, set it to `{}`: `{"rows": {}}`. An
   empty `VOLUME_ALERT_THRESHOLDS` used to mean no alerts and now means all defaults; for
   no alerts, set all five measures to `{}`. The message says `measure=` where it said
-  `decision=`.
+  `decision=`, and has it in the message template: Sentry groups by that, so each measure
+  should be an issue of its own.
 - A query counts toward the alerts also when its audit row could not be written.
 - When the alert counters cannot reach the cache, a query logs one WARNING, not an
   ERROR with a traceback.
@@ -88,15 +90,28 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   from django.db.models.functions import Length
   from mcp_sql.models import MCPQueryLog
 
-  (
+  long_errors = (
       MCPQueryLog.objects.filter(rejection_reason="execution_error")
       .annotate(size=Length("error"))
       .filter(size__gt=2000)
-      .values("user_id")
-      .annotate(n=Count("id"))
-      .order_by("-n")
   )
+  long_errors.values("user_id").annotate(n=Count("id")).order_by("-n")
   ```
+
+  Those rows still hold the data. After your investigation, cut them; this cannot be
+  undone, and their first 1,024 characters stay:
+
+  ```python
+  from django.db.models.functions import Left
+
+  long_errors.update(error=Left("error", 1024))
+  ```
+- **One row could be of any size.** The first row was always returned whole, so an
+  aggregate sliced into columns, `substr(string_agg(name, ','), 1, 4000), …`, returned a
+  whole column of a table past `HARD_LIMIT` and `BYTES_LIMIT`, with `truncated` false.
+  Only columns that the role may read. 0.2.0b1 and earlier are affected; `result_bytes`
+  did count it. The first row is now cut at `BYTES_LIMIT`: after that, each cell that is
+  not NULL is only `…[truncated]`.
 - `result_bytes` and `BYTES_LIMIT` counted a non-ASCII letter as 6 bytes or more. They
   count UTF-8 now, as sent, so such results are cut a little later than before.
 - A cell of up to 4,096 characters but more than 4 KiB was marked `…[truncated]` with

@@ -1040,7 +1040,8 @@ def test_calls_have_their_own_volume_alert(
     # A call that CALL_LIMIT refuses counts too.
     assert surfaces._record_call(ctx, "echo", {}) == surface.call_limit
     (record,) = caplog.records
-    assert f"(pk={surface_user.pk}) measure=tool_calls reached 2" in record.getMessage()
+    assert "measure=tool_calls user=" in record.getMessage()
+    assert f"(pk={surface_user.pk}) reached 2 " in record.getMessage()
     # Apart from the SQL queries.
     assert cache.get(f"mcp_sql:vol:allowed:3600:{surface_user.pk}") is None
 

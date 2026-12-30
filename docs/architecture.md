@@ -904,9 +904,14 @@ The load-bearing invariants and footguns, grouped by layer:
   N+1 trick still runs in both cases — we just suppress the flag when
   the caller's intent was honored. `test_executor.TestExecutorLimitClamp`
   pins both directions.
-- **First row always lands even if it exceeds `BYTES_LIMIT`.** Otherwise
-  the agent sees `rows=0, truncated=true` and has no idea what was
-  returned. The byte cap kicks in from the second row onward.
+- **First row always lands even if it exceeds `BYTES_LIMIT`, but cut.** Without
+  it the agent sees `rows=0, truncated=true` and has no idea what was
+  returned. From the limit on, each cell of that row that is not NULL is only
+  `…[truncated]`; an aggregate sliced into columns
+  (`substr(string_agg(name, ','), 1, 4000), …`) could otherwise return a whole
+  table in one row. The marks come on top of `BYTES_LIMIT`, about 30 KB for the
+  1,664 columns that PostgreSQL allows, and so do JSON escapes in the one cell
+  that is cut in the middle.
 - **Non-primitive cell types are coerced to `str()` in the row pipeline.**
   Decimal, datetime, UUID, bytes all become JSON-storable strings before
   they hit `QueryResult.rows`. Byte accounting uses `json.dumps(default=str)`

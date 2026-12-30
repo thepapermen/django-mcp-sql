@@ -98,13 +98,15 @@ def _count(user_id: object, amounts: dict[str, int], user_label: str) -> None:
             for window, threshold in thresholds[measure].items():
                 total = _add(_volume_key(measure, window, user_id), amount, window)
                 if total - amount < threshold <= total:
+                    # The measure is in the message itself, not an argument: Sentry
+                    # groups by the message, and `bytes` must not be one more event of
+                    # an issue that `rows` opened and somebody muted.
                     logger.error(
-                        "MCP query-volume tripwire: user=%s (pk=%s) measure=%s "
-                        "reached %d within a %ds window (threshold=%d) — alert "
-                        "only, it blocks nothing.",
+                        f"MCP query-volume tripwire: measure={measure} "
+                        "user=%s (pk=%s) reached %d within a %ds window "
+                        "(threshold=%d) — alert only, it blocks nothing.",
                         user_label or "?",
                         user_id,
-                        measure,
                         total,
                         window,
                         threshold,

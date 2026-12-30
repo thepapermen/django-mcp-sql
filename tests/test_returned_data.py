@@ -99,3 +99,24 @@ def test_rows_are_counted_as_sent(query):
     assert log.result_bytes == sum(
         len(json.dumps(row, ensure_ascii=False).encode()) for row in result.rows
     )
+
+
+def test_a_column_sliced_into_one_row_stops_at_bytes_limit(query, settings):
+    settings.MCP_SQL["LIMITS"]["BYTES_LIMIT"] = 2_000
+    slices = ", ".join(
+        f"substr(string_agg(name, ','), {i * 100 + 1}, 100) AS c{i}" for i in range(40)
+    )
+    result, log = query(f"SELECT {slices}, NULL, 7 FROM {TABLE}")  # noqa: S608
+    (row,) = result.rows
+    assert result.truncated
+    assert log.truncated
+    assert len(row) == len(result.columns) == 42
+    # Whole cells, one that is cut, then only marks; NULL stays NULL.
+    marks = [i for i, cell in enumerate(row) if cell == TRUNCATION_MARK]
+    first = marks[0]
+    assert all(len(cell) == 100 for cell in row[: first - 1])
+    assert row[first - 1].endswith(TRUNCATION_MARK)
+    assert row[first:] == [TRUNCATION_MARK] * (40 - first) + [None, TRUNCATION_MARK]
+    without_marks = json.dumps(row[:first], ensure_ascii=False).encode()
+    assert len(without_marks) <= 2_000 + len(TRUNCATION_MARK.encode())
+    assert log.result_bytes == len(json.dumps(row, ensure_ascii=False).encode())

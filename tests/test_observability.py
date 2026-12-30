@@ -40,7 +40,8 @@ class TestRecordQueryVolume:
         # Names the user (pk + label) so the Sentry event is actionable.
         assert "pk=42" in msg
         assert "alice@example.com" in msg
-        assert "measure=allowed" in msg
+        # In the message, not an argument: each measure is its own Sentry issue.
+        assert "measure=allowed" in tripped[0].msg
         # Counter kept advancing past the threshold (no reset, no re-alert).
         assert cache.get("mcp_sql:vol:allowed:3600:42") == 5
 
@@ -149,7 +150,9 @@ class TestReturnedData:
         _set_thresholds(settings, {"bytes": {3600: 100}})
         assert self._alerts(caplog, 99) == []
         (message,) = self._alerts(caplog, 70, 500)
-        assert "measure=bytes reached 169 within a 3600s window" in message
+        assert (
+            "measure=bytes user=? (pk=1) reached 169 within a 3600s window" in message
+        )
 
     @pytest.mark.parametrize("amount", [100, 5_000])
     def test_first_query_can_cross(self, settings, caplog, amount):

@@ -763,8 +763,9 @@ def _cap_rows(
     to their `str()` form so `QueryResult.rows` is JSON-storable. Byte
     accounting uses `json.dumps(default=str)` which mirrors that coercion.
 
-    First row is always kept even if it alone exceeds BYTES_LIMIT — caller
-    can't see the truncation hint until at least one row lands.
+    The first row is always kept, so that the agent sees what the query returns. If it
+    alone exceeds BYTES_LIMIT, its cells are cut from there on: an aggregate sliced into
+    columns could otherwise return a whole table in one row.
     """
     total_cap = mcp_sql_config()["LIMITS"]["BYTES_LIMIT"]
     out: list[list[Cell]] = []
@@ -772,15 +773,36 @@ def _cap_rows(
     truncated = False
     for row in rows:
         capped: list[Cell] = [_cap_cell(v) for v in row]
-        # As `fencing` sends it: ASCII escapes would count `č` as 6 bytes.
-        row_json = json.dumps(capped, default=str, ensure_ascii=False)
-        row_bytes = len(row_json.encode("utf-8"))
-        if out and total + row_bytes > total_cap:
+        row_bytes = _sent_bytes(capped)
+        if total + row_bytes > total_cap:
             truncated = True
-            break
+            if out:
+                break
+            capped = _cut_row(capped, total_cap)
+            row_bytes = _sent_bytes(capped)
         out.append(capped)
         total += row_bytes
     return out, total, truncated
+
+
+def _sent_bytes(value: object) -> int:
+    """As `fencing` sends it: ASCII escapes would count `č` as 6 bytes."""
+    return len(json.dumps(value, default=str, ensure_ascii=False).encode("utf-8"))
+
+
+def _cut_row(row: list[Cell], max_bytes: int) -> list[Cell]:
+    """`row`, with only the truncation mark in each cell after `max_bytes`.
+
+    The cell at the limit keeps what fits. NULL stays: it is no data, and a mark would
+    say that there was some.
+    """
+    out: list[Cell] = []
+    left = max_bytes - len("[]")
+    for cell in row:
+        fits = cell is None or _sent_bytes(cell) <= left
+        out.append(cell if fits else _cut(str(cell), max(left - len('""'), 0)))
+        left -= _sent_bytes(out[-1]) + len(", ")
+    return out
 
 
 def _utf8_len(text: str) -> int:
