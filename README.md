@@ -71,9 +71,10 @@ then nothing leaves at all. So the product doesn't keep your data *in* — it
 controls *which* rows an agent can ever reach, and logs every one that moves.
 Pick your agent accordingly.
 
-> **Status**: beta. The public API and settings shape are stabilizing, but
-> may still shift before `1.0`. The PyPI badge above shows the current
-> release.
+> **Status**: stable since `0.3.0`, the first release that is not a beta. Until
+> `1.0`, a new minor version (`0.4`, `0.5`) may still change the settings or the
+> API; the [changelog](https://github.com/thepapermen/django-mcp-sql/blob/main/CHANGELOG.md)
+> marks such changes as breaking and lists the upgrade steps.
 
 ## Quickstart — try it in 5 minutes
 

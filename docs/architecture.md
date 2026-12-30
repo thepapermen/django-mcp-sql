@@ -1114,13 +1114,13 @@ The load-bearing invariants and footguns, grouped by layer:
   here — the MCP cohort is small (active users with MFA + the perm), so
   the bar to silently block a legitimate user is `THRESHOLD` failed
   probes from the shared egress within the window; if it ever materialises
-  raise `BAD_TOKEN_IP_THRESHOLD`. Cache-outage posture: fail-open —
-  `throttle.is_ip_blocked` returns False, downstream DOT runs normally
-  (legitimate users keep working, bad-token traffic resumes at full
-  volume — same as if the block feature were off). The outage surfaces
-  through the cache backend's own health monitoring and the one-shot
-  `MCP <scope> counter increment failed` WARNING from
-  `throttle.record_attempt`, not through any mcp_sql-maintained counter.
+  raise `BAD_TOKEN_IP_THRESHOLD`. Cache-outage posture: **with Redis down, requests
+  fail.** A Redis client raises exceptions of its own, which `throttle` does
+  not catch (only Python's `ConnectionError`, and then it lets the request
+  through), so a request with a token and a client registration end in a 500
+  until Redis is back. A request without a token still gets its 401. Do not
+  "fix" this by letting them through: without the cache there is no IP block,
+  no `CALL_LIMIT` and no volume alert.
 
 - **Discovery views trust `ALLOWED_HOSTS` + `SECURE_PROXY_SSL_HEADER`.**
   `views/discovery.py` builds absolute URLs from `request.scheme` and
