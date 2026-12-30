@@ -18,8 +18,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   100 an hour and 300 a day per user, over all surfaces. It also counts calls that
   `CALL_LIMIT` refused. Alert only; what a tool returns is not measured.
 - **Django 6.1 and Python 3.14 and 3.15 are supported.** Django 6.1 itself needs
-  PostgreSQL 15 and Django REST framework 3.18. Django 6.2 may be installed as
-  soon as it is out: the tests run on its development branch. Its new password-hash
+  PostgreSQL 15 and Django REST framework 3.18. Django 6.2's
+  pre-releases may be installed too, to try them: the tests run on its development
+  branch. The final 6.2 will need a later release of this package. Its new password-hash
   iterations will cost each user one reconnect (see "Changed").
 - **Audit rows name the OAuth client**: `MCPQueryLog.application_name`, shown and
   searchable in the admin (`MCPAuthRejectionLog` had it already). Migration `0015`; rows

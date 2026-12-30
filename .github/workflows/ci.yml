@@ -83,9 +83,9 @@ jobs:
         run: pytest --pyargs mcp_sql.tests --create-db --nomigrations
 
   # The next Django, to see a break before its release. It never fails the run: the
-  # break may be Django's own. Once 6.2 has an alpha (planned for 19 January 2027), the
-  # development branch becomes 6.3, over our cap: change the install line to
-  # `--pre '.[allauth,test]' "Django>=6.2a1,<6.3"`.
+  # break may be Django's own. It is installed last and by force, since our cap does
+  # not allow the version it says it is. Once 6.2 has an alpha (planned for 19 January
+  # 2027), use one line instead: `pip install --pre -e '.[allauth,test]' "Django>=6.2a1"`.
   test-django-dev:
     runs-on: ubuntu-latest
     continue-on-error: true
@@ -113,9 +113,9 @@ jobs:
           PGPASSWORD=postgres psql -h 127.0.0.1 -U postgres -d postgres
           -v ON_ERROR_STOP=1 -v app_role=postgres -f sql/role_setup.sql
       - name: Install package + test deps
-        run: >-
+        run: |
           pip install -e '.[allauth,test]'
-          "Django @ https://github.com/django/django/archive/main.tar.gz"
+          pip install "Django @ https://github.com/django/django/archive/main.tar.gz"
       - name: Run the test suite
         run: pytest --pyargs mcp_sql.tests --create-db --nomigrations
 

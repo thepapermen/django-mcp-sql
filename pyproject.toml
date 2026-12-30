@@ -57,12 +57,13 @@ classifiers = [
     "Topic :: Internet :: WWW/HTTP",
 ]
 dependencies = [
-    # The 4.2 LTS, 5.2 LTS, 6.0 and 6.1 lines, and 6.2, which is not released
-    # yet: CI runs the suite on Django's development branch. The package's own
+    # The 4.2 LTS, 5.2 LTS, 6.0 and 6.1 lines, and the pre-releases of 6.2, but
+    # not 6.2 itself, which nobody could test yet: once CI passes on it, make
+    # this `<6.3`. The package's own
     # surface is Django-version-agnostic — no 5.x/6.x-only APIs — so the
     # supported range is bounded only by the dependencies. Widen the cap per
     # line after CI proves it.
-    "django>=4.2,<6.3",
+    "django>=4.2,!=6.2,<6.2.1",
     # Stable DRF surface only (auth-class subclass, @api_view, permissions).
     # Floor 3.14 is the LOWEST DRF we support — the version a legacy Django 4.2
     # app is likely already pinning. Support is a staircase, not a rectangle:

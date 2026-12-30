@@ -459,8 +459,9 @@ DRF:
 - **Django 6.1 needs PostgreSQL 15** or later.
 - **Django 6.0 drops Python 3.11**; **Django 4.2 has no Python 3.13** — hence
   the ragged Python columns.
-- **Django 6.2** (planned for April 2027) may be installed: the test suite runs on its
-  development branch. A change before its release can still break something.
+- **Django 6.2** (planned for April 2027): you may try its pre-releases, and the test
+  suite runs on its development branch. The final 6.2 will need a later release of this
+  package.
 - `django-oauth-toolkit`, `mcp`, `postgast`, `a2wsgi`, and `pydantic` are not
   Django-version-coupled within their declared ranges.
 
