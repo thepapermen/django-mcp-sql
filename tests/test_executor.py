@@ -273,13 +273,20 @@ class TestExecutorParserRejectAudit:
         assert log.row_count is None
         assert log.user == user
 
-    @pytest.mark.parametrize("step", ["parse_and_validate", "render_checked"])
+    @pytest.mark.parametrize(
+        "step",
+        [
+            "executor.parse_and_validate",
+            "executor.render_checked",
+            "parser.postgast.parse",
+        ],
+    )
     def test_unexpected_parser_error_is_audited_and_raised(
         self, step, monkeypatch, caplog
     ):
         _stub_readonly_connections(monkeypatch)
         bug = MagicMock(side_effect=RecursionError("too deep"))
-        monkeypatch.setattr(f"mcp_sql.executor.{step}", bug)
+        monkeypatch.setattr(f"mcp_sql.{step}", bug)
         sql = "SELECT id FROM auth_permission"
 
         with pytest.raises(RecursionError, match="too deep"):

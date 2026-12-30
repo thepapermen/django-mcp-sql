@@ -236,6 +236,9 @@ REFUSED = {
         'SELECT public.auth_group."concat" FROM auth_group',
         "SELECT id FROM auth_group g WHERE g.to_json::text LIKE 'x'",
         'SELECT s.to_jsonb FROM auth_permission AS s("To_Jsonb")',
+        "SELECT v.column1 FROM auth_group g, LATERAL (VALUES (g)) v",
+        "SELECT v.a FROM auth_group g, LATERAL (VALUES (1), (g::text)) v(a)",
+        "SELECT (VALUES (to_jsonb(g))) FROM auth_group g",
         "SELECT (SELECT public.auth_group.to_jsonb "
         "FROM (SELECT 1 AS to_jsonb) auth_group) FROM auth_group",
     ],
@@ -248,6 +251,7 @@ ACCEPTED = [
     ";;/* é */ SELECT 'é' AS \"ü\";",
     "(SELECT id FROM auth_permission ORDER BY id LIMIT 5)",
     "VALUES (1, 2), (3, 4)",
+    "SELECT v.a FROM auth_group g, LATERAL (VALUES (g.id), (g.id + 1)) v(a)",
     "SELECT id FROM Auth_Permission",
     "SELECT id FROM public.auth_permission",
     "SELECT id FROM ANALYTICS.widget",
@@ -402,6 +406,13 @@ def test_protobuf_keeps_its_depth_limit_for_everything_else():
     assert gate("SELECT 1" + " + 1" * 150)[0] is None
     with pytest.raises(DecodeError):
         Value.FromString(data)
+
+
+@pytest.mark.parametrize("terms", [100, 50_000])  # protobuf's limit, libpg_query's
+def test_too_deep_a_query_gets_a_clear_answer(monkeypatch, terms):
+    monkeypatch.setattr("mcp_sql.parser._allow_deep_messages", None)
+    with pytest.raises(QueryRejectedError, match="nested too deeply: simplify it"):
+        parse_and_validate("SELECT 1" + " + 1" * terms, allowed_tables=())
 
 
 @pytest.mark.parametrize("run", ["-" * 256, "/**/" * 250_000, "+" * 1_000_000])
