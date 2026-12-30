@@ -136,7 +136,7 @@ rows, returned bytes and tool-surface calls per hour and day (one `ERROR` per th
 Memcached as the cache), an `ERROR` when a user is added to the MCP permission group,
 and read-only Django admin browsers for both audit tables plus a per-user
 usage-summary view (queries, returned rows and bytes, auth rejections; for the
-last 1h / 24h / 7d or a calendar month). The package emits `logger.error` only — wire a Sentry
+last 1h / 24h / 7d and for a calendar month). The package emits `logger.error` only — wire a Sentry
 `LoggingIntegration(event_level=logging.ERROR)` to receive these as events;
 the package itself never imports `sentry_sdk`.
 

@@ -16,51 +16,54 @@
     after all limits. Metadata tools and tool surfaces show as queries only; the alerts
     count tool surfaces apart, as tool calls.
   </p>
-  <form method="get">
-    <label for="month">Period:</label>
-    <select name="month" id="month">
-      <option value="">Last 1h / 24h / 7d</option>
-      {% for option in months %}
-        <option value="{{ option }}" {% if option == month %}selected{% endif %}>{{ option }}</option>
-      {% endfor %}
-    </select>
-    <input type="submit" value="Show" />
-  </form>
-  <table id="result_list">
-    <thead>
-      <tr>
-        <th rowspan="2">User</th>
-        {% for label in period_labels %}<th colspan="5">{{ label }}</th>{% endfor %}
-      </tr>
-      <tr>
-        {% for label in period_labels %}
-          <th>allowed</th>
-          <th>rejected</th>
-          <th>auth-rej</th>
-          <th>rows</th>
-          <th>bytes</th>
-        {% endfor %}
-      </tr>
-    </thead>
-    <tbody>
-      {% for row in rows %}
-        <tr class="{% cycle 'row1' 'row2' %}">
-          <td>{{ row.label }}</td>
-          {% for cell in row.cells %}
-            <td>{{ cell.allowed }}</td>
-            <td>{{ cell.rejected }}</td>
-            <td>{{ cell.auth }}</td>
-            <td>{{ cell.rows|floatformat:"0g" }}</td>
-            <td>{{ cell.bytes|filesizeformat }}</td>
+  {% for table in usage %}
+    {% if forloop.last %}
+      <h2 id="usage-month">One month</h2>
+      <form method="get" action="#usage-month">
+        <select name="month" aria-label="Month">
+          {% for option in months %}
+            <option value="{{ option }}" {% if option == month %}selected{% endif %}>{{ option }}</option>
+          {% endfor %}
+        </select>
+        <input type="submit" value="Show" />
+      </form>
+    {% endif %}
+    <table>
+      <thead>
+        <tr>
+          <th rowspan="2">User</th>
+          {% for label in table.labels %}<th colspan="5">{{ label }}</th>{% endfor %}
+        </tr>
+        <tr>
+          {% for label in table.labels %}
+            <th>allowed</th>
+            <th>rejected</th>
+            <th>auth-rej</th>
+            <th>rows</th>
+            <th>bytes</th>
           {% endfor %}
         </tr>
-      {% empty %}
-        <tr>
-          <td colspan="{{ col_count }}">No MCP activity in this period.</td>
-        </tr>
-      {% endfor %}
-    </tbody>
-  </table>
+      </thead>
+      <tbody>
+        {% for row in table.rows %}
+          <tr class="{% cycle 'row1' 'row2' %}">
+            <td>{{ row.label }}</td>
+            {% for cell in row.cells %}
+              <td>{{ cell.allowed }}</td>
+              <td>{{ cell.rejected }}</td>
+              <td>{{ cell.auth }}</td>
+              <td>{{ cell.rows|floatformat:"0g" }}</td>
+              <td>{{ cell.bytes|filesizeformat }}</td>
+            {% endfor %}
+          </tr>
+        {% empty %}
+          <tr>
+            <td colspan="{{ table.col_count }}">No MCP activity in this period.</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% endfor %}
   <h2>When you get an alert</h2>
   {% if alerts.windows %}
     <table>

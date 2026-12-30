@@ -22,7 +22,7 @@ in `docs/oauth.md` and use the Django shell.
 
 This module also registers READ-ONLY admins for the two audit tables
 (`MCPQueryLog`, `MCPAuthRejectionLog`) plus a per-user usage-summary view
-(queries, returned rows and bytes, auth-rejections; last 1h/24h/7d or a month) —
+(queries, returned rows and bytes, auth-rejections; last 1h/24h/7d and a month) —
 the instrument for tuning `MCP_SQL["VOLUME_ALERT_THRESHOLDS"]`.
 """
 
@@ -171,16 +171,21 @@ class MCPQueryLogAdmin(_ReadOnlyModelAdmin):
             raise PermissionDenied
         now = timezone.now()
         months = _last_months(now)
-        if period := _month_period(request.GET.get("month", "")):
-            periods = [period]
-            if period[0] not in months:
-                months.append(period[0])
-        else:
-            periods = [
-                (label, now - timedelta(seconds=seconds), now)
-                for label, seconds in _USAGE_WINDOWS
-            ]
-        rows = _usage_rows(periods)
+        month = _month_period(request.GET.get("month", "")) or _month_period(months[0])
+        if month[0] not in months:
+            months.append(month[0])
+        recent = [
+            (label, now - timedelta(seconds=seconds), now)
+            for label, seconds in _USAGE_WINDOWS
+        ]
+        usage = [
+            {
+                "labels": [label for label, _start, _end in periods],
+                "col_count": len(periods) * 5 + 1,
+                "rows": _usage_rows(periods),
+            }
+            for periods in (recent, [month])
+        ]
         return TemplateResponse(
             request,
             "admin/mcp_sql/usage_summary.html",
@@ -189,12 +194,10 @@ class MCPQueryLogAdmin(_ReadOnlyModelAdmin):
                 "title": "MCP usage summary",
                 "opts": self.model._meta,
                 "months": months,
-                "month": period[0] if period else "",
-                "period_labels": [label for label, _start, _end in periods],
-                "col_count": len(periods) * 5 + 1,
-                "rows": rows,
+                "month": month[0],
+                "usage": usage,
                 "alerts": _alerts(),
-                "sizes": _sizes([row["cells"][-1] for row in rows]),
+                "sizes": _sizes([row["cells"][-1] for row in usage[0]["rows"]]),
             },
         )
 

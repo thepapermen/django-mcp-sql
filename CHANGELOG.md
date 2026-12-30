@@ -17,9 +17,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 - **An alert on tool-surface calls, on by default**: `"tool_calls"` in the same setting,
   100 an hour and 300 a day per user, over all surfaces. It also counts calls that
   `CALL_LIMIT` refused. Alert only; what a tool returns is not measured.
-- The admin usage summary shows returned rows and bytes per user, and can show a
-  calendar month. Below it: the alert limits, and how many rows or pages of text they
-  are. Queries that failed before this release have no byte count.
+- The admin usage summary shows returned rows and bytes per user, and has a
+  second table for a calendar month. Below them: the alert limits, and how many rows or
+  pages of text they are. Queries that failed before this release have no byte count.
 
 ### Changed
 

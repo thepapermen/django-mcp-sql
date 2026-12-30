@@ -96,7 +96,7 @@ class TestUsageSummaryView:
         )
 
         resp = admin_client.get(self._url())
-        rows = resp.context["rows"]
+        rows = resp.context["usage"][0]["rows"]
         row = next(r for r in rows if r["label"] == user.get_username())
         # cells aligned to (1h, 24h, 7d); the 8-day row is excluded everywhere.
         hour = {"allowed": 3, "rejected": 2, "auth": 1, "rows": 1200, "bytes": 3072}
@@ -142,8 +142,10 @@ class TestUsageSummaryView:
                 user=user, reason=AuthRejectionReason.NO_PERM, started_at=when
             )
         resp = self._month(admin_client, "2025-12")
-        assert resp.context["period_labels"] == ["2025-12"]
-        (row,) = resp.context["rows"]
+        recent, month = resp.context["usage"]
+        assert recent["labels"] == ["1h", "24h", "7d"]
+        assert month["labels"] == ["2025-12"]
+        (row,) = month["rows"]
         assert [(cell["rows"], cell["auth"]) for cell in row["cells"]] == [(110, 2)]
 
     def test_selected_month_stays_selected(self, admin_client, mcp_mfa_on):
@@ -163,13 +165,15 @@ class TestUsageSummaryView:
             "\uff12026-12",
         ],
     )
-    def test_anything_else_is_the_usual_page(self, admin_client, mcp_mfa_on, month):
+    def test_anything_else_is_the_current_month(self, admin_client, mcp_mfa_on, month):
         resp = self._month(admin_client, month)
-        assert resp.context["period_labels"] == ["1h", "24h", "7d"]
+        this_month = timezone.localdate().strftime("%Y-%m")
+        assert resp.context["usage"][1]["labels"] == [this_month]
 
     @pytest.mark.parametrize("month", ["0001-01", "9999-11"])
     def test_extreme_month_is_empty(self, admin_client, mcp_mfa_on, month):
-        assert self._month(admin_client, month).context["rows"] == []
+        usage = self._month(admin_client, month).context["usage"]
+        assert usage[1] == {"labels": [month], "col_count": 6, "rows": []}
 
     def test_offers_the_last_12_months_of_local_time(self, settings):
         settings.TIME_ZONE = "Europe/Berlin"
