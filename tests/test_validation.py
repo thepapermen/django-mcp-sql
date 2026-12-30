@@ -143,7 +143,7 @@ class TestAllowedModelsShape:
         ],
     )
     def test_malformed_entry_rejected(self, entry):
-        with pytest.raises(ImproperlyConfigured, match="app_label.ModelName"):
+        with pytest.raises(ImproperlyConfigured, match=r"app_label\.ModelName"):
             validate_mcp_sql_settings(_cfg(ALLOWED_MODELS=[entry]))
 
     @pytest.mark.parametrize(

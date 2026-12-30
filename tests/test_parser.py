@@ -72,20 +72,26 @@ REFUSED = {
     ],
     OutcomeReason.WRITEABLE_CTE: [
         "WITH a AS (DELETE FROM auth_permission RETURNING id) SELECT id FROM a",
-        "WITH a AS (INSERT INTO auth_group(name) VALUES ('x') RETURNING id) "
-        "SELECT id FROM a",
+        (
+            "WITH a AS (INSERT INTO auth_group(name) VALUES ('x') RETURNING id) "
+            "SELECT id FROM a"
+        ),
         "WITH a AS (UPDATE auth_group SET name='x' RETURNING id) SELECT id FROM a",
         "WITH a AS (DELETE FROM auth_group), a AS (SELECT 1) SELECT 1",
-        "WITH a AS (MERGE INTO auth_group g USING auth_permission p ON g.id = p.id "
-        "WHEN MATCHED THEN DELETE RETURNING g.id) SELECT id FROM a",
+        (
+            "WITH a AS (MERGE INTO auth_group g USING auth_permission p ON g.id = p.id "
+            "WHEN MATCHED THEN DELETE RETURNING g.id) SELECT id FROM a"
+        ),
     ],
     OutcomeReason.SELECT_INTO: [
         "SELECT id INTO new_table FROM auth_permission",
     ],
     OutcomeReason.DISALLOWED_CONSTRUCT: [
         # References no table, and doubles a string until the timeout.
-        "WITH RECURSIVE t(n, s) AS (VALUES (1, repeat('a', 4000)) UNION ALL "
-        "SELECT n+1, s || s FROM t WHERE n < 30) SELECT n, s FROM t",
+        (
+            "WITH RECURSIVE t(n, s) AS (VALUES (1, repeat('a', 4000)) UNION ALL "
+            "SELECT n+1, s || s FROM t WHERE n < 30) SELECT n, s FROM t"
+        ),
         "WITH RECURSIVE p AS (SELECT id FROM auth_permission) SELECT id FROM p",
         "SELECT id FROM auth_permission ORDER BY id LIMIT 5 OFFSET 10",
         "SELECT id FROM auth_permission OFFSET 100",
@@ -133,8 +139,10 @@ REFUSED = {
         'WITH "SECRET" AS (SELECT 1 AS a) SELECT x FROM secret',
         'WITH secret AS (SELECT 1 AS a) SELECT x FROM "SECRET"',
         "WITH \u212aey AS (SELECT 1 AS a) SELECT x FROM key",
-        "SELECT s.x FROM secret s JOIN "
-        "(WITH secret AS (SELECT 1 AS x) SELECT x FROM secret) q ON TRUE",
+        (
+            "SELECT s.x FROM secret s JOIN "
+            "(WITH secret AS (SELECT 1 AS x) SELECT x FROM secret) q ON TRUE"
+        ),
     ],
     OutcomeReason.DISALLOWED_FUNCTION: [
         "SELECT current_user",
@@ -181,37 +189,61 @@ REFUSED = {
         "SELECT (s).pg_sleep FROM (SELECT 1 AS pg_sleep) s",
         "SELECT p.current_setting FROM auth_permission p",
         # `x` is a column here, so `(x).f` is not a field of the row `x`.
-        "SELECT (x).current_setting "
-        "FROM (SELECT 'server_version'::text AS x, 1 AS current_setting) x",
-        "SELECT (text).current_setting FROM (SELECT 'server_version'::text) q, "
-        "(SELECT 1 AS current_setting) text",
+        (
+            "SELECT (x).current_setting "
+            "FROM (SELECT 'server_version'::text AS x, 1 AS current_setting) x"
+        ),
+        (
+            "SELECT (text).current_setting FROM (SELECT 'server_version'::text) q, "
+            "(SELECT 1 AS current_setting) text"
+        ),
         "SELECT (xmin).pg_sleep FROM auth_permission, (SELECT 1 AS pg_sleep) xmin",
         "SELECT (s).pg_sleep FROM auth_group AS g(a), (SELECT 1 AS pg_sleep) s",
-        "SELECT (s).current_setting FROM (SELECT 'server_version'::text AS s), "
-        "(SELECT 1 AS current_setting) s",
-        "SELECT (SELECT public.g.pg_typeof FROM (SELECT 1 AS pg_typeof) g) "
-        "FROM auth_group g",
-        "SELECT (SELECT x.pg_typeof FROM auth_group JOIN auth_permission USING (id) "
-        "AS x) FROM (SELECT 1 AS pg_typeof) x",
+        (
+            "SELECT (s).current_setting FROM (SELECT 'server_version'::text AS s), "
+            "(SELECT 1 AS current_setting) s"
+        ),
+        (
+            "SELECT (SELECT public.g.pg_typeof FROM (SELECT 1 AS pg_typeof) g) "
+            "FROM auth_group g"
+        ),
+        (
+            "SELECT (SELECT x.pg_typeof FROM auth_group JOIN auth_permission USING (id)"
+            " AS x) FROM (SELECT 1 AS pg_typeof) x"
+        ),
         # `column1` is the column of the VALUES.
-        "SELECT (VALUES ('server_version'::text) ORDER BY "
-        "((column1).current_setting)::int LIMIT 1) "
-        "FROM (SELECT 1 AS current_setting) AS column1",
-        "VALUES ('x'::text, (SELECT 1 FROM (SELECT 1 AS pg_x) column1)) "
-        "ORDER BY (column1).pg_x",
+        (
+            "SELECT (VALUES ('server_version'::text) ORDER BY "
+            "((column1).current_setting)::int LIMIT 1) "
+            "FROM (SELECT 1 AS current_setting) AS column1"
+        ),
+        (
+            "VALUES ('x'::text, (SELECT 1 FROM (SELECT 1 AS pg_x) column1)) "
+            "ORDER BY (column1).pg_x"
+        ),
         # The inner `q` counts.
-        "WITH q AS (SELECT 1 AS pg_x) SELECT (WITH q AS (SELECT id FROM auth_group) "
-        "SELECT q.pg_x FROM q) FROM q",
+        (
+            "WITH q AS (SELECT 1 AS pg_x) SELECT (WITH q AS (SELECT id FROM auth_group)"
+            " SELECT q.pg_x FROM q) FROM q"
+        ),
         # A subquery sees neither its siblings nor its own alias.
-        "SELECT (SELECT q.z FROM (SELECT 1 AS pg_typeof) x, "
-        "(SELECT x.pg_typeof AS z) q) FROM auth_group x",
-        "SELECT (SELECT x.z FROM (SELECT x.pg_typeof AS z, 1 AS pg_typeof) x) "
-        "FROM auth_group x",
-        "SELECT (SELECT (s).current_setting FROM (SELECT 1 AS current_setting) s) "
-        "FROM (SELECT 'server_version'::text AS s) o",
-        "SELECT (WITH c AS (SELECT (s).current_setting "
-        "FROM (SELECT 1 AS current_setting) s) SELECT current_setting FROM c) "
-        "FROM (SELECT 'server_version'::text AS s) o",
+        (
+            "SELECT (SELECT q.z FROM (SELECT 1 AS pg_typeof) x, "
+            "(SELECT x.pg_typeof AS z) q) FROM auth_group x"
+        ),
+        (
+            "SELECT (SELECT x.z FROM (SELECT x.pg_typeof AS z, 1 AS pg_typeof) x) "
+            "FROM auth_group x"
+        ),
+        (
+            "SELECT (SELECT (s).current_setting FROM (SELECT 1 AS current_setting) s) "
+            "FROM (SELECT 'server_version'::text AS s) o"
+        ),
+        (
+            "SELECT (WITH c AS (SELECT (s).current_setting "
+            "FROM (SELECT 1 AS current_setting) s) SELECT current_setting FROM c) "
+            "FROM (SELECT 'server_version'::text AS s) o"
+        ),
     ],
     OutcomeReason.SELECT_STAR: [
         "SELECT * FROM auth_permission",
@@ -239,8 +271,10 @@ REFUSED = {
         "SELECT v.column1 FROM auth_group g, LATERAL (VALUES (g)) v",
         "SELECT v.a FROM auth_group g, LATERAL (VALUES (1), (g::text)) v(a)",
         "SELECT (VALUES (to_jsonb(g))) FROM auth_group g",
-        "SELECT (SELECT public.auth_group.to_jsonb "
-        "FROM (SELECT 1 AS to_jsonb) auth_group) FROM auth_group",
+        (
+            "SELECT (SELECT public.auth_group.to_jsonb "
+            "FROM (SELECT 1 AS to_jsonb) auth_group) FROM auth_group"
+        ),
     ],
 }
 ACCEPTED = [
@@ -328,8 +362,10 @@ class TestCheckOrdering:
         [
             (
                 OutcomeReason.WRITEABLE_CTE,
-                "WITH RECURSIVE a AS (DELETE FROM secret RETURNING *) "
-                "SELECT * INTO b FROM a OFFSET 1",
+                (
+                    "WITH RECURSIVE a AS (DELETE FROM secret RETURNING *) "
+                    "SELECT * INTO b FROM a OFFSET 1"
+                ),
             ),
             (OutcomeReason.SELECT_INTO, "SELECT * INTO b FROM secret OFFSET 1"),
             (OutcomeReason.DISALLOWED_CONSTRUCT, "SELECT * FROM secret OFFSET 1"),
@@ -351,11 +387,15 @@ def test_select_star_can_be_allowed():
     for sql in (
         "SELECT * FROM auth_permission t WHERE t.pg_typeof IS NULL",
         # `c` is a column of `s`, which the star hides.
-        "SELECT (c).current_setting FROM (SELECT (z).* FROM (SELECT 1, "
-        "'server_version'::text AS c) z) s(a), (SELECT 1 AS current_setting) c",
-        "SELECT (SELECT (column2).current_setting FROM (VALUES (r.*)) v, "
-        "(SELECT 1 AS current_setting) column2) "
-        "FROM (SELECT 1 AS a, 'server_version'::text AS b) r",
+        (
+            "SELECT (c).current_setting FROM (SELECT (z).* FROM (SELECT 1, "
+            "'server_version'::text AS c) z) s(a), (SELECT 1 AS current_setting) c"
+        ),
+        (
+            "SELECT (SELECT (column2).current_setting FROM (VALUES (r.*)) v, "
+            "(SELECT 1 AS current_setting) column2) "
+            "FROM (SELECT 1 AS a, 'server_version'::text AS b) r"
+        ),
     ):
         assert gate(sql, ban=False)[0] == OutcomeReason.DISALLOWED_FUNCTION
 
