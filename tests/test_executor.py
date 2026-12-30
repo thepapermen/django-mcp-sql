@@ -36,6 +36,7 @@ NOT tested (acknowledged gaps)
 """
 
 import datetime
+import json
 from decimal import Decimal
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -122,6 +123,10 @@ class TestCapCell:
         assert "A" * 4096 in out
         assert len(out) <= 4096 + len("…[truncated]")
 
+    def test_cap_is_in_bytes_and_keeps_whole_characters(self):
+        assert _cap_cell("č" * 2048) == "č" * 2048
+        assert _cap_cell("a" + "č" * 2048) == "a" + "č" * 2047 + "…[truncated]"
+
 
 class TestHintConstants:
     """`schemas._STATEMENT_TIMEOUT_TEXT` is hardcoded so the closed enum /
@@ -169,14 +174,24 @@ class TestCapRows:
         # We stopped before exceeding the cap; total can equal but not exceed.
         assert total <= 200
 
-    def test_first_row_always_kept(self, settings):
-        # Even a single huge row that exceeds BYTES_LIMIT lands; truncation
-        # only applies from the *second* row onward. Otherwise the agent
-        # would see "rows=0 truncated=true" with no hint of what happened.
+    def test_first_row_always_kept_but_cut(self, settings):
+        # Without it the agent would see "rows=0 truncated=true" with no hint of what
+        # happened.
         settings.MCP_SQL["LIMITS"]["BYTES_LIMIT"] = 50
-        rows, _total, trunc = _cap_rows([("A" * 1000,)])
-        assert len(rows) == 1
-        assert trunc is False
+        rows, total, trunc = _cap_rows([(1, "A" * 1000, 23, None, True), (2, "b")])
+        mark = "…[truncated]"
+        assert rows == [[1, "A" * 43 + mark, mark, None, mark]]
+        assert total == len(json.dumps(rows[0], ensure_ascii=False).encode())
+        assert trunc is True
+
+    def test_a_first_row_of_just_the_limit_is_whole(self, settings):
+        row = (1, "áčž", None)
+        settings.MCP_SQL["LIMITS"]["BYTES_LIMIT"] = 19
+        assert _cap_rows([row]) == ([list(row)], 19, False)
+
+    def test_bytes_are_counted_as_sent(self):
+        _rows, total, _trunc = _cap_rows([("áčž",)])
+        assert total == len('["áčž"]'.encode())
 
     def test_decimal_and_datetime_serialise_in_byte_count(self, settings):
         settings.MCP_SQL["LIMITS"]["BYTES_LIMIT"] = 10_000

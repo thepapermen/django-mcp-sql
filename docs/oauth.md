@@ -551,8 +551,9 @@ unaudited. `client_ip` is left empty when `REMOTE_ADDR` is not one address
 (e.g. a forwarded list your proxy setup passes through). Filter the admin by
 the surface name. (A call whose arguments do not fit
 the tool's signature is refused by FastMCP before it reaches the tool and
-leaves no row.) Surface rows do not count toward the query-volume
-tripwires; `CALL_LIMIT` bounds a surface's volume.
+leaves no row.) Calls count toward their own per-user alert, `tool_calls` in
+`VOLUME_ALERT_THRESHOLDS`, not toward the query ones; `CALL_LIMIT` is what blocks. What
+a tool returns is not measured.
 
 ## Revoking access
 
@@ -739,9 +740,13 @@ minted (see [Revoking access](#revoking-access)).
 
 ### "I got a query-volume tripwire Sentry alert"
 
-The volume tripwire fires when a user crosses an hourly/daily allowed- or
-rejected-query threshold (`MCP_SQL["VOLUME_ALERT_THRESHOLDS"]`). It is an
-ALERT only — the query was not blocked. Open the [usage summary](#auditing-usage)
+The volume tripwire fires when a user crosses an hourly/daily threshold
+(`MCP_SQL["VOLUME_ALERT_THRESHOLDS"]`). `measure=` in the message says of what:
+`allowed` or `rejected` queries, returned `rows` or `bytes`, or `tool_calls` on your
+tool surfaces. Many bytes with few
+rows means aggregates such as `string_agg`, or failed queries whose error text
+quotes data: read the queries. It is an
+ALERT only — it blocks nothing. Open the [usage summary](#auditing-usage)
 to see the user's recent volume, then either revoke their tokens if the
 activity looks abusive, or raise the threshold if it is legitimate heavy use
 (MCP agents are greedy; the defaults are deliberately generous).
@@ -749,16 +754,21 @@ activity looks abusive, or raise the threshold if it is legitimate heavy use
 ## Auditing usage
 
 The fastest read is the **admin usage summary** at *MCP query logs → Usage
-summary* (`/admin/mcp_sql/mcpquerylog/usage-summary/`): per-user allowed /
-rejected query counts and auth-rejection counts per rolling window
-(1h / 24h / 7d) — the instrument for tuning
-`MCP_SQL["VOLUME_ALERT_THRESHOLDS"]`. Both audit tables also have read-only
-admin browsers (filter by decision / tool / reason, `date_hierarchy` on
-`started_at`).
+summary* (`/admin/mcp_sql/mcpquerylog/usage-summary/`): per user, allowed and
+rejected queries, tool calls if you have tool surfaces, returned rows and
+bytes, and auth rejections over the last 1h / 24h / 7d — the instrument for
+tuning `MCP_SQL["VOLUME_ALERT_THRESHOLDS"]`. A second table shows one calendar
+month in the project's `TIME_ZONE`, the current one unless you pick another;
+for one older than 12 months, put it in the address: `?month=2025-03`. Both
+audit tables also have read-only admin browsers (filter by decision / tool /
+reason, `date_hierarchy` on `started_at`).
 
 For ad-hoc work, all `/mcp/sql/` activity attributes to a `MCPQueryLog` row
 with `user`, `tool`, `token_id`, `client_ip`, `decision`,
-`rejection_reason`, `duration_ms`, `row_count`, and `truncated`.
+`rejection_reason`, `duration_ms`, `row_count`, `result_bytes`, and `truncated`.
+`row_count` and `result_bytes` are what the agent got, after all limits. For a
+query that ran and failed, `result_bytes` is the size of the error text and
+`row_count` is empty.
 
 Per-user audit (paste into Django shell):
 
@@ -776,6 +786,7 @@ for log in qs:
         log.rejection_reason or "ok",
         log.duration_ms,
         log.row_count,
+        log.result_bytes,
         repr(log.raw_sql[:80]),
     )
 ```
@@ -784,13 +795,13 @@ Per-day volume:
 
 ```python
 from datetime import date
-from django.db.models import Count
+from django.db.models import Count, Sum
 from mcp_sql.models import MCPQueryLog
 (
     MCPQueryLog.objects
     .filter(started_at__date=date.today())
     .values("user__email")
-    .annotate(n=Count("id"))
+    .annotate(n=Count("id"), rows=Sum("row_count"), bytes=Sum("result_bytes"))
     .order_by("-n")
 )
 ```

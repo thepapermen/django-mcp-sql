@@ -62,8 +62,8 @@ Operational runbooks: `docs/role-setup.md` (DB role + grants) and
 | `schemas.py` | `QueryResult` dataclass + `OutcomeReason` short-code vocabulary + `HINTS` map (agent-facing text per reason + truncation hint). Reused by the MCP transport layer. |
 | `fencing.py` | `fence_query_result(payload)` — wraps `run_query`'s untrusted, DB-sourced fields (`rows`, and `error` when set) in a per-response random-UUID `<untrusted-data-…>` XML fence plus a `data_handling` instruction, so injected DB content (email subjects, contact names, comments, …) can't forge the boundary and be read as agent instructions. Pure-Python / Django-free (travels with the package); called from the `run_query` tool closure in `views/mcp_endpoint.py`. |
 | `parser.py` | `parse_and_validate(raw_sql, *, allowed_tables, ban_select_star=True, table_columns=None) -> ParsedQuery` runs every check on the tree of PostgreSQL's own grammar (see "The SQL parser"): one statement, a SELECT-shaped root, no writeable or recursive CTE, no SELECT INTO, OFFSET, `WITH TIES` or locking clause, no function in FROM, only whitelisted tables (schema and name; a CTE hides a table only where it is in scope), no system schema, no denied function (exact names, prefixes, `crosstab<N>`, set-returning ones; also written `x.name` or `(x).name`), no `SELECT *` or whole row. `render_checked(parsed, limit) -> str` is the text to run. Raises `QueryRejectedError(reason, detail)`. |
-| `executor.py` | `run_query(*, user, profile, raw_sql, limit=None, token_id="", client_ip=None, client_redirect="") -> QueryResult`. Pipeline: parse → extract user's SQL `LIMIT N` → resolve effective cap as `min(kwarg, sql_LIMIT, HARD_LIMIT)` defaulting to `DEFAULT_LIMIT` (`limit=0` short-circuits without touching DB) → wrap the query with `LIMIT N+1` (`parser.render_checked`) → open `mcp_readonly` tx → `enter_readonly_session` → check column rights (profiles with column rules only) → execute → per-cell + total byte caps → write one `MCPQueryLog` row → return. Every code path (parser reject, executor error, timeout, success, `limit=0` short-circuit, `ExecutorMisconfiguredError`) writes exactly one audit row. The audit row carries `raw_sql`, `normalized_sql`, `wrapped_sql`, `row_count`, `result_bytes`, `duration_ms`, `decision`, and `rejection_reason` — never the actual row contents (privacy / retention concern on a CRM with shipper PII). |
-| `observability.py` | `record_query_volume(*, user_id, decision, user_label="")` — per-(user, decision, window) fixed-window cache counters (mirrors `throttle`'s `cache.add`+`incr` primitive), called from `executor._audit_safely` on every audited row. Emits ONE `logger.error` (Sentry event) at each crossing of `MCP_SQL["VOLUME_ALERT_THRESHOLDS"][decision][window]` (hour + day, allowed + rejected). ALERTS, never blocks; fail-open on cache trouble. The alert names the user (pk + `get_username()`); it never logs SQL. |
+| `executor.py` | `run_query(*, user, profile, raw_sql, limit=None, token_id="", client_ip=None, client_redirect="") -> QueryResult`. Pipeline: parse → extract user's SQL `LIMIT N` → resolve effective cap as `min(kwarg, sql_LIMIT, HARD_LIMIT)` defaulting to `DEFAULT_LIMIT` (`limit=0` short-circuits without touching DB) → wrap the query with `LIMIT N+1` (`parser.render_checked`) → open `mcp_readonly` tx → `enter_readonly_session` → check column rights (profiles with column rules only) → execute → per-cell + total byte caps → write one `MCPQueryLog` row → return. Every code path (parser reject, executor error, timeout, success, `limit=0` short-circuit, `ExecutorMisconfiguredError`) writes exactly one audit row. The audit row carries `raw_sql`, `normalized_sql`, `wrapped_sql`, `row_count`, `result_bytes`, `duration_ms`, `decision`, and `rejection_reason` — never the rows (privacy / retention). `error` can quote values, so it is cut to 1 KiB. |
+| `observability.py` | `record_query_volume(*, user_id, decision, row_count=None, result_bytes=None, user_label="")` — per-(user, measure, window) fixed-window cache counters (mirrors `throttle`'s `cache.add`+`incr` primitive), called from `executor._audit_safely` for every query, also when its audit row could not be written. Measures: `allowed` / `rejected` queries, returned `rows` / `bytes`. `record_tool_call(*, user_id, user_label="")`, called from `surfaces._record_call`, does the same for `tool_calls`. Emits ONE `logger.error` (Sentry event) at each crossing of `MCP_SQL["VOLUME_ALERT_THRESHOLDS"][measure][window]`; on by default (`conf.volume_alert_thresholds`). Needs Redis or Memcached: the database and file caches do not keep the window. ALERTS, never blocks; fail-open on cache trouble. The alert names the user (pk + `get_username()`); it never logs SQL. |
 | `oauth.py` | `MCPOAuth2Validator` — rejects any client_id that isn't the `mcp-sql` Application and any scope set that isn't `{"mcp:sql"}` or one tool surface's scope. Also issues, rotates, caps and refuses refresh tokens (see "Token lifetime"). |
 | `auth.py` | `MCPOAuth2Authentication` — DRF auth class subclassing DOT's `OAuth2Authentication` with per-request re-validation of `is_active`, `is_mfa_enabled`, and an unambiguous single-profile assignment via `resolve_profile` (binds `request.mcp_profile`; a revoked assignment, ambiguity, or removed MFA device invalidates outstanding tokens immediately, without waiting for the 6h hard cap). The view layers `@permission_classes([IsAuthenticated])` on top of this so the package's "you must be authenticated" contract is self-contained — anonymous fall-through is rejected by the view's own decorator, never by the consumer's `REST_FRAMEWORK["DEFAULT_PERMISSION_CLASSES"]` (stock DRF defaults to `AllowAny`, which would silently let probes reach the bridge and break OAuth bootstrap). **Mounted only on `/mcp/sql/`**; never added to `REST_FRAMEWORK["DEFAULT_AUTHENTICATION_CLASSES"]`. |
 | `views/oauth_authorize.py` | `MCPAuthorizationView` — subclasses DOT's `AuthorizationView` and runs the issuance gate (`is_active + is_mfa_enabled` + an unambiguous single-profile binding via `resolve_profile`, denying `NO_PERM` / `AMBIGUOUS_PROFILE`) before delegating to upstream `dispatch`. Failed gates raise `PermissionDenied` (HTTP 403); unauthenticated requests fall through to DOT's `LoginRequiredMixin` (redirect to login). Renders a **package-owned** consent template, `template_name = "mcp_sql/authorize.html"` (uniquely named so it is never shadowed by DOT's bundled `oauth2_provider/authorize.html` regardless of `INSTALLED_APPS` order, and so a consumer can re-theme it by overriding `mcp_sql/authorize.html` in their own template dir). `render_to_response` injects `resource_name = RESOURCE_NAME` so the consent page shows the configured server name (the same identity in the RFC 9728 metadata) instead of DOT's opaque per-client `application.name` (`mcp-sql-<token>` for every DCR client). `render_to_response` is the single chokepoint for the view's only two template renders — the consent page (`get`) and the fatal-client-error page (`error_response` when oauthlib refuses to redirect: unknown `client_id` / untrusted `redirect_uri`); recoverable OAuth errors 302 back to the client, success 302s with the code, and the gate's `PermissionDenied` renders the consumer's `403.html` — none of those go through here. The error branch ignores `resource_name`; `setdefault` leaves a preset value untouched. |
@@ -76,7 +76,7 @@ Operational runbooks: `docs/role-setup.md` (DB role + grants) and
 | `views/oauth_token.py` | `MCPTokenView` — DOT's `TokenView`, answering `invalid_grant` instead of a 500 when a logout deletes the new access token before DOT reads it back. |
 | `views/registration.py` | RFC 7591 OAuth 2.0 Dynamic Client Registration endpoint at `/o/register`. Anonymous JSON POST that creates a new `Application` row with the curated public-client / PKCE-required posture and a `mcp-sql-<token>` name (so the prefix-based validator/auth/signal recognise it). Enforces RFC 8252 §7.3 loopback-only `redirect_uris` server-side and applies a **silent** per-IP block via `throttle` — once an IP crosses the threshold it gets an inert 201 (no `Application` row persisted) indistinguishable from success. Request-body size is capped at 64 KiB by `decorators.cap_request_body`, applied to all four OAuth endpoints in `urls.py`; periodic cleanup of stale dynamically-registered Applications is deferred until a concrete abuse pattern names the threat. |
 | `signals.py` | Five receivers. (1) `user_logged_out` → deletes the user's pending codes, refresh tokens, their chain records and access tokens (see "Logout revocation") scoped to BOTH the canonical `mcp-sql` Application AND every dynamically-registered `mcp-sql-*` Application (`Q \| Q`) — the `mcp-sql-` prefix also covers settings-declared `mcp-sql-cloud.<name>` clients. (2) `post_migrate` `provision_mcp_profiles` → idempotently `get_or_create`s one Permission (content_type `mcpquerylog`) + one Group per `MCP_SQL["PROFILES"]` entry (config-derived, replaces static `Meta.permissions` + migration 0004). (2b) `post_migrate` `provision_mcp_cloud_clients` → idempotently `update_or_create`s one curated `Application` (`mcp-sql-cloud.<name>`, public/PKCE, no secret, `skip_authorization=False`, per-entry `redirect_uris`) per `MCP_SQL["CLOUD_CLIENTS"]` entry; create/update only (never deletes — settings-gated recognition is the off-switch). (3) `post_migrate` `audit_grants_drift_after_migrate` → calls `reconcile_grants(strict=False, apply=False)` and logs a WARNING when any profile's grants drift from its whitelist. **Read-only on the signal path.** Apply happens explicitly via `python manage.py mcp_sql_grants --apply` (`reconcile_grants(strict=True, apply=True)`) as a deploy step. Lenient mode: a fresh env whose DBA has not yet created the roles logs a WARNING and skips. (4) `m2m_changed` on `User.groups.through` → `logger.error` (Sentry event) when a user is ADDED to ANY MCP profile group; layered on top, a second ERROR when the addition leaves the user in >1 MCP profile group (ambiguous → denied until fixed). Gain-only, group-only by design (no defense without a named threat): losing a group, direct `user_permissions` grants, and group-permission-set changes are deliberately out of scope. Names the affected user(s) + profile(s); None-safe before provisioning (fresh DB). |
-| `admin.py` | Unregisters django-oauth-toolkit's ModelAdmins (single-Application invariant), AND registers READ-ONLY admins for `MCPQueryLog` / `MCPAuthRejectionLog` (browse-only — `has_add/change/delete_permission` all False, via a LOCAL mixin, deliberately not a consumer-provided read-only mixin) plus a per-user **usage-summary** view at `/admin/mcp_sql/mcpquerylog/usage-summary/` aggregating allowed/rejected query + auth-rejection counts per rolling window (1h/24h/7d) — the `VOLUME_ALERT_THRESHOLDS` tuning instrument. `search_fields`/`ordering`/summary labels traverse the consumer user model's `USERNAME_FIELD`; the `user_email` display stays `get_username()`-generic — no email-keyed assumption. |
+| `admin.py` | Unregisters django-oauth-toolkit's ModelAdmins (single-Application invariant), AND registers READ-ONLY admins for `MCPQueryLog` / `MCPAuthRejectionLog` (browse-only — `has_add/change/delete_permission` all False, via a LOCAL mixin, deliberately not a consumer-provided read-only mixin) plus a per-user **usage-summary** view at `/admin/mcp_sql/mcpquerylog/usage-summary/` aggregating allowed/rejected queries, tool-surface calls (a column only where `TOOL_SURFACES` is set), returned rows and bytes, and auth-rejections over 1h/24h/7d and over one calendar month (`?month=2026-12`) — the `VOLUME_ALERT_THRESHOLDS` tuning instrument. `search_fields`/`ordering`/summary labels traverse the consumer user model's `USERNAME_FIELD`; the `user_email` display stays `get_username()`-generic — no email-keyed assumption. |
 | `migrations/0004_create_mcp_sql_users_group.py` | Retained **no-op**. Originally created the `mcp_sql_users` group + `mcp_sql.use_mcp_session` permission; provisioning moved to the config-derived `provision_mcp_profiles` `post_migrate` receiver (signals.py) because the package can't enumerate consumer profile names in a migration. Kept so the graph stays intact for environments that already applied it. |
 | `management/commands/mcp_sql_role_setup.py` | `--emit-sql`: generates the N-role bootstrap SQL (one `CREATE ROLE … NOLOGIN` + GUC defaults + membership `GRANT … TO <app_role>` per distinct profile role) from `MCP_SQL["PROFILES"]`, mirroring `sql/role_setup.sql`. Read-only — prints to stdout for a DBA to review/run (`… --emit-sql \| psql … -v app_role=<role>`); never connects or applies. |
 | `migrations/0005_create_mcp_sql_application.py` | Hand-written data migration creating the curated `mcp-sql` OAuth Application: public client, PKCE, `skip_authorization=True` (turned off again by 0014), RFC 8252 loopback redirect URI `http://127.0.0.1` (only — DOT 3.x doesn't treat `localhost` as loopback). |
@@ -110,9 +110,15 @@ MCP_SQL = {
     },
     "BAN_SELECT_STAR": True,
     "LIMITS": {"DEFAULT_LIMIT": ..., "HARD_LIMIT": ..., "BYTES_LIMIT": ...},
-    "VOLUME_ALERT_THRESHOLDS": {  # {decision: {window_seconds: threshold}}
+    # {measure: {window_seconds: threshold}}. Optional: these are the defaults,
+    # also for a measure left out. {"rows": {}} turns that one off; no alerts at
+    # all takes {} for each of the five.
+    "VOLUME_ALERT_THRESHOLDS": {
         "allowed": {3600: 50, 86400: 150},
         "rejected": {3600: 50, 86400: 150},
+        "rows": {3600: 2_000, 86400: 6_000},
+        "bytes": {3600: 128 * 1024, 86400: 384 * 1024},
+        "tool_calls": {3600: 100, 86400: 300},
     },
     "REFRESH_TOKEN_MAX_AGE_SECONDS": 0,   # opt-in; 0 (the default) = off
     "TOOL_SURFACES": {                    # opt-in; {} (the default) = off
@@ -273,9 +279,14 @@ PostgreSQL's reading of the query, not on another project's.
   function, and a failed connection without host and login. For a profile with
   `fields` / `exclude`, three errors come without the names of columns: a misspelt
   column (only the hint is dropped), an ambiguous one, and one missing from
-  `GROUP BY`. The audit row keeps the full text. Not covered: the type of an excluded
+  `GROUP BY`. The audit row keeps these names. Not covered: the type of an excluded
   column, as in `operator does not exist: my_enum + integer`; the table or schema at
   which a query inside a function of your own fails.
+- **PostgreSQL's error texts are cut to 1 KiB**, for the agent and in the audit row. PostgreSQL
+  quotes the value it could not cast, however long: `string_agg(name, ',')::int`
+  returned a whole column, past `HARD_LIMIT` and `BYTES_LIMIT`. A failed query can
+  still tell up to 1 KiB of data, so its size is in `result_bytes` and counts toward
+  the volume alerts.
 - **An unqualified table counts as the one in `public`.** With a `db_table` in
   another schema (`analytics"."widget`), queries must name the schema. With tables
   found through a `search_path`, only the unqualified name is accepted. The gate does
@@ -687,8 +698,9 @@ can skip the checks below:
   and no error text reaches the agent. FastMCP validates
   the arguments against the signature first: a call that does not fit is
   refused there — nothing runs, nothing is recorded, no budget is spent.
-  These rows stay out of the per-user volume tripwire, whose thresholds are
-  tuned for SQL traffic; `CALL_LIMIT` is a surface's volume control.
+  Each recorded call, also one that `CALL_LIMIT` refuses, counts toward the per-user
+  `tool_calls` alert, over all surfaces and apart from the SQL queries. The alert
+  blocks nothing; `CALL_LIMIT` does. What a tool returns is not measured.
 - `CALL_LIMIT` (optional): a fixed-window budget per (surface, user) in the
   Django cache (`cache.add` + `cache.incr`, like `throttle`); once spent the
   row is `rejected` / `call_limit`, the tool does not run, and the agent gets
@@ -892,9 +904,14 @@ The load-bearing invariants and footguns, grouped by layer:
   N+1 trick still runs in both cases — we just suppress the flag when
   the caller's intent was honored. `test_executor.TestExecutorLimitClamp`
   pins both directions.
-- **First row always lands even if it exceeds `BYTES_LIMIT`.** Otherwise
-  the agent sees `rows=0, truncated=true` and has no idea what was
-  returned. The byte cap kicks in from the second row onward.
+- **First row always lands even if it exceeds `BYTES_LIMIT`, but cut.** Without
+  it the agent sees `rows=0, truncated=true` and has no idea what was
+  returned. From the limit on, each cell of that row that is not NULL is only
+  `…[truncated]`; an aggregate sliced into columns
+  (`substr(string_agg(name, ','), 1, 4000), …`) could otherwise return a whole
+  table in one row. The marks come on top of `BYTES_LIMIT`, about 30 KB for the
+  1,664 columns that PostgreSQL allows, and so do JSON escapes in the one cell
+  that is cut in the middle.
 - **Non-primitive cell types are coerced to `str()` in the row pipeline.**
   Decimal, datetime, UUID, bytes all become JSON-storable strings before
   they hit `QueryResult.rows`. Byte accounting uses `json.dumps(default=str)`
@@ -915,7 +932,7 @@ The load-bearing invariants and footguns, grouped by layer:
   because the role can read more of a column-restricted table than declared.
   Real PG errors use
   `'execution_error'`. The per-user volume tripwire (`observability.py`)
-  reads `decision` + the closed reason vocabulary, not `error` text.
+  reads `decision`, `row_count` and `result_bytes`, not `error` text.
 - **Hint vocabulary stays Django-free.** `schemas.py` does NOT import
   `session.py` (would pull `grants.py` → Django). The timeout text in
   `HINTS[TIMEOUT]` is hardcoded to `5s` and pinned to the actual GUC value

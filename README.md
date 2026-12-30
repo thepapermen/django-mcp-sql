@@ -130,14 +130,43 @@ before it runs (no audit row, no call), and an optional per-user call budget
 applies. See
 [docs/architecture.md → Tool surfaces](docs/architecture.md#tool-surfaces).
 
-**Observability** — per-user query-volume tripwires (one `ERROR` per
-`(user, decision, window)` crossing of `VOLUME_ALERT_THRESHOLDS`; alerts,
-never blocks), an `ERROR` when a user is added to the MCP permission group,
-and read-only Django admin browsers for both audit tables plus a per-user
-usage-summary view (allowed / rejected / auth-rejection counts per rolling
-window). The package emits `logger.error` only — wire a Sentry
-`LoggingIntegration(event_level=logging.ERROR)` to receive these as events;
-the package itself never imports `sentry_sdk`.
+**Observability** — per-user volume alerts, on by default: queries, returned
+rows, returned bytes and tool-surface calls per hour and day (one `ERROR` per
+threshold of `VOLUME_ALERT_THRESHOLDS` crossed; alerts, never blocks; needs
+Redis or Memcached as the cache), an `ERROR` when a user is added to the MCP
+permission group, and read-only Django admin browsers for both audit tables
+plus a per-user usage-summary view (queries, tool calls, returned rows and
+bytes, auth rejections; for the last 1h / 24h / 7d and for a calendar month).
+The package emits `logger.error` only — wire a Sentry
+`LoggingIntegration(event_level=logging.ERROR)` to receive these as events; the
+package itself never imports `sentry_sdk`.
+
+When you get an alert, with the defaults:
+
+| Per user | 1 hour | 24 hours |
+|---|---|---|
+| Allowed queries | 50 | 150 |
+| Rejected queries | 50 | 150 |
+| Returned rows | 2,000 | 6,000 |
+| Returned data | 128 KB | 384 KB |
+| Tool calls | 100 | 300 |
+
+An alert never blocks anyone. A lot of data in few rows means long texts, many
+records packed into one row, or failed queries whose error quotes data. Tool calls are
+those on your [tool surfaces](docs/architecture.md#tool-surfaces), all together; what
+they return is not measured. To change a limit, set that measure in
+`VOLUME_ALERT_THRESHOLDS`; `{}` as its value turns it off.
+
+How much data is that?
+
+| About | 128 KB | 384 KB |
+|---|---|---|
+| Short rows: a few numbers, a code, a date | 2,600 | 7,900 |
+| Contacts: name, e-mail, phone, address | 1,000 | 3,100 |
+| Pages of text | 66 | 200 |
+
+These are estimates. The usage summary shows both tables for your own limits and the
+average row that your users get.
 
 ## Security model — prompt injection & untrusted data
 
@@ -304,12 +333,17 @@ MCP_SQL = {
     },
     "BAN_SELECT_STAR": True,
     "LIMITS": {"DEFAULT_LIMIT": 10, "HARD_LIMIT": 100, "BYTES_LIMIT": 256 * 1024},
-    # Per-user volume tripwires: {decision: {window_seconds: threshold}}.
-    # Crossing emits one Sentry ERROR per (user, decision, window) bucket;
-    # it alerts, it never blocks.
+    # Optional. Per-user volume alerts: {measure: {window_seconds: threshold}}.
+    # These are the defaults, also for a measure you leave out. To turn one off, set
+    # it to {}: {"rows": {}}. Crossing one logs one ERROR; it never blocks.
+    # "allowed" / "rejected" count queries. One row can hold thousands of aggregated
+    # records: only "bytes" shows those.
     "VOLUME_ALERT_THRESHOLDS": {
         "allowed": {3600: 50, 86400: 150},
         "rejected": {3600: 50, 86400: 150},
+        "rows": {3600: 2_000, 86400: 6_000},
+        "bytes": {3600: 128 * 1024, 86400: 384 * 1024},
+        "tool_calls": {3600: 100, 86400: 300},
     },
     "BAD_TOKEN_IP_THRESHOLD": 100,
     "BAD_TOKEN_IP_WINDOW_SECONDS": 21600,

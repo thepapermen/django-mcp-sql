@@ -12,42 +12,124 @@
 {% endblock breadcrumbs %}
 {% block content %}
   <p>
-    Per-user MCP query and auth-rejection counts per rolling window. Use this
-    to tune <code>MCP_SQL["VOLUME_ALERT_THRESHOLDS"]</code>. The tripwire
-    alerts (it never blocks); these counts show who is approaching a threshold.
-    These are rolling wall-clock windows; the tripwire itself uses fixed
-    windows anchored at each user's first query, so the two can differ
-    slightly near a boundary.
+    Per user: queries, and the rows and bytes that <code>run_query</code> returned,
+    after all limits. Metadata tools count as queries.
+    {% if has_tools %}
+      Tool calls are those on your tool surfaces, also refused ones; what they return is
+      not measured.
+    {% endif %}
   </p>
-  <table id="result_list">
+  {% for table in usage %}
+    {% if forloop.last %}
+      <h2 id="usage-month">One month</h2>
+      <form method="get" action="#usage-month">
+        <select name="month" aria-label="Month">
+          {% for option in months %}
+            <option value="{{ option }}" {% if option == month %}selected{% endif %}>{{ option }}</option>
+          {% endfor %}
+        </select>
+        <input type="submit" value="Show" />
+      </form>
+    {% endif %}
+    <table>
+      <thead>
+        <tr>
+          <th rowspan="2">User</th>
+          {% for label in table.labels %}<th colspan="{{ columns }}">{{ label }}</th>{% endfor %}
+        </tr>
+        <tr>
+          {% for label in table.labels %}
+            <th>allowed</th>
+            <th>rejected</th>
+            <th>auth-rej</th>
+            {% if has_tools %}<th>tool calls</th>{% endif %}
+            <th>rows</th>
+            <th>bytes</th>
+          {% endfor %}
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in table.rows %}
+          <tr class="{% cycle 'row1' 'row2' %}">
+            <td>{{ row.label }}</td>
+            {% for cell in row.cells %}
+              <td>{{ cell.allowed }}</td>
+              <td>{{ cell.rejected }}</td>
+              <td>{{ cell.auth }}</td>
+              {% if has_tools %}<td>{{ cell.tools }}</td>{% endif %}
+              <td>{{ cell.rows|floatformat:"0g" }}</td>
+              <td>{{ cell.bytes|filesizeformat }}</td>
+            {% endfor %}
+          </tr>
+        {% empty %}
+          <tr>
+            <td colspan="{{ table.col_count }}">No MCP activity in this period.</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% endfor %}
+  <h2>When you get an alert</h2>
+  {% if alerts.windows %}
+    <table>
+      <thead>
+        <tr>
+          <th>Per user</th>
+          {% for window in alerts.windows %}<th>{{ window }}</th>{% endfor %}
+        </tr>
+      </thead>
+      <tbody>
+        {% for measure, thresholds in alerts.measures %}
+          <tr>
+            <td>
+              {% if measure == "rows" %}
+                Returned rows
+              {% elif measure == "bytes" %}
+                Returned data
+              {% elif measure == "tool_calls" %}
+                Tool calls
+              {% else %}
+                {{ measure|capfirst }} queries
+              {% endif %}
+            </td>
+            {% for threshold in thresholds %}
+              <td>
+                {% if threshold is None %}
+                  off
+                {% elif measure == "bytes" %}
+                  {{ threshold|filesizeformat }}
+                {% else %}
+                  {{ threshold|floatformat:"0g" }}
+                {% endif %}
+              </td>
+            {% endfor %}
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    <p>
+      An alert never blocks anyone. A lot of data in few rows means long texts, many
+      records packed into one row, or failed queries whose error quotes data.
+    </p>
+  {% else %}
+    <p>All alerts are off.</p>
+  {% endif %}
+  <h2>How much data is that?</h2>
+  <table>
     <thead>
       <tr>
-        <th rowspan="2">User</th>
-        {% for label in window_labels %}<th colspan="3">{{ label }}</th>{% endfor %}
-      </tr>
-      <tr>
-        {% for label in window_labels %}
-          <th>allowed</th>
-          <th>rejected</th>
-          <th>auth-rej</th>
-        {% endfor %}
+        <th>About</th>
+        {% for amount in sizes.amounts %}<th>{{ amount|filesizeformat }}</th>{% endfor %}
       </tr>
     </thead>
     <tbody>
-      {% for row in rows %}
-        <tr class="{% cycle 'row1' 'row2' %}">
-          <td>{{ row.label }}</td>
-          {% for cell in row.cells %}
-            <td>{{ cell.allowed }}</td>
-            <td>{{ cell.rejected }}</td>
-            <td>{{ cell.auth }}</td>
-          {% endfor %}
-        </tr>
-      {% empty %}
+      {% for label, counts in sizes.comparisons %}
         <tr>
-          <td colspan="{{ col_count }}">No MCP activity in any window.</td>
+          <td>{{ label }}</td>
+          {% for count in counts %}<td>{{ count|floatformat:"-1g" }}</td>{% endfor %}
         </tr>
       {% endfor %}
     </tbody>
   </table>
+  <p>These are estimates.</p>
 {% endblock content %}

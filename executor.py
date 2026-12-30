@@ -60,6 +60,9 @@ COLUMN_NAMING_ERRORS = {
     "42803": "A column must be in GROUP BY or in an aggregate function",
 }
 PER_CELL_BYTE_CAP = 4096
+# PostgreSQL quotes the value it could not cast, however long:
+# `string_agg(name, ',')::int` returned a whole column, past every limit.
+ERROR_BYTE_CAP = 1024
 TRUNCATION_MARK = "…[truncated]"
 
 
@@ -283,6 +286,7 @@ def run_query(  # noqa: C901, PLR0911, PLR0913, PLR0915 — linear audited pipel
             re.search(rf"\b{re.escape(t)}\b", denied)
             for t in restricted_tables(profile)
         )
+        agent_error = _cut(_agent_error(exc, profile), ERROR_BYTE_CAP)
         _audit_safely(
             user=user,
             profile=profile.name,
@@ -294,6 +298,8 @@ def run_query(  # noqa: C901, PLR0911, PLR0913, PLR0915 — linear audited pipel
             wrapped_sql=wrapped_sql,
             started_at=started_at,
             duration_ms=duration_ms,
+            # The text can quote values, so it counts as returned data.
+            result_bytes=_utf8_len(agent_error),
             client_ip=client_ip,
             client_redirect=client_redirect,
             error=str(exc) if expected else f"Unexpected error: {exc!r}",
@@ -305,7 +311,7 @@ def run_query(  # noqa: C901, PLR0911, PLR0913, PLR0915 — linear audited pipel
             rejection_reason=reason,
             hint=HINTS["column_rights" if column_denied else reason],
             duration_ms=duration_ms,
-            error=_agent_error(exc, profile),
+            error=agent_error,
         )
     duration_ms = (perf_counter_ns() - t0) // 1_000_000
 
@@ -385,7 +391,7 @@ def _reject(  # noqa: PLR0913
     return QueryResult(
         rejection_reason=reason,
         hint=HINTS.get(reason, ""),
-        error=error,
+        error=_cut(error, ERROR_BYTE_CAP),
     )
 
 
@@ -555,7 +561,7 @@ def _refuse_misconfigured(  # noqa: PLR0913
     return QueryResult(
         rejection_reason=OutcomeReason.MISCONFIGURED,
         hint=HINTS.get(OutcomeReason.MISCONFIGURED, ""),
-        error=agent_error,
+        error=_cut(agent_error, ERROR_BYTE_CAP),
     )
 
 
@@ -641,7 +647,12 @@ def _audit_safely(**fields: Unpack[AuditFields]) -> None:
 
     No retry: a `default`-DB outage usually lasts longer than any
     reasonable retry budget. The Sentry signal is the actionable channel.
+
+    `error` is cut to `ERROR_BYTE_CAP`: it can quote values, and this table is
+    not to hold a copy of the data.
     """
+    if "error" in fields:
+        fields["error"] = _cut(fields["error"], ERROR_BYTE_CAP)
     storable = {
         name: storable_text(value) if isinstance(value, str) else value
         for name, value in fields.items()
@@ -653,14 +664,14 @@ def _audit_safely(**fields: Unpack[AuditFields]) -> None:
         # if the full payload is dropped by the structured logging layer.
         reason = fields.get("rejection_reason") or "<allowed>"
         logger.exception(
-            "MCP audit row write failed (reason=%s); response returned anyway",
+            "MCP audit row write failed (user pk=%s, reason=%s); response returned "
+            "anyway",
+            fields["user"].pk,
             reason,
         )
-        return
-    # Single chokepoint for the per-user volume tripwire: every audited row
-    # — run_query and the metadata tools, allowed and rejected — flows
-    # through here, so counting on success keeps one counter per query. Only
-    # the id + decision cross into observability (no PII, no SQL). Broad
+    # Single chokepoint for the per-user volume tripwire: every query —
+    # run_query and the metadata tools, allowed and rejected — flows through
+    # here once. Counted even without its row: the agent gets the data. Broad
     # guard because the tripwire is non-critical: a bug in it must never turn
     # a query that already ran + audited into a 500.
     try:
@@ -668,6 +679,8 @@ def _audit_safely(**fields: Unpack[AuditFields]) -> None:
         observability.record_query_volume(
             user_id=user.pk,
             decision=fields["decision"],
+            row_count=fields.get("row_count"),
+            result_bytes=fields.get("result_bytes"),
             user_label=user.get_username(),
         )
     except Exception:
@@ -717,9 +730,9 @@ def _classify_db_error(exc: BaseException) -> OutcomeReason:
     `statement_timeout` raises SQLSTATE 57014 (query canceled); the
     `EXECUTION_ERROR` bucket covers every other DB-side failure.
 
-    Agent-facing error-text policy: the executor surfaces `str(exc)`
-    verbatim in `QueryResult.error`. PG includes literal data values in
-    its messages for cast / range / constraint errors (e.g.
+    Agent-facing error-text policy: the agent gets PostgreSQL's text, less the
+    names `_agent_error` removes, up to `ERROR_BYTE_CAP`. PG includes literal
+    data values in its messages for cast / range / constraint errors (e.g.
     `invalid input syntax for type integer: "alice@example.com"`), which
     means the error path can expose values for columns the agent did not
     request in its projection. This is accepted by design:
@@ -732,11 +745,8 @@ def _classify_db_error(exc: BaseException) -> OutcomeReason:
     - The agent's self-correction loop needs PG error text to recognise
       and retry on cast / type errors; sanitising would force it to
       debug blind and degrade the legitimate-use case.
-    - `MCPQueryLog.error` keeps the full PG text for operator triage
-      even when the agent-facing path bypasses `row_count` accounting.
-
-    Phase 4's daily-volume Sentry signal will flag anomalous cast-error
-    rates as the external observability channel for this trade-off.
+    - The cap bounds what one failed query can carry, and its size goes into
+      `MCPQueryLog.result_bytes`, so many of them show up as volume.
     """
     if pgcode(exc) == PG_QUERY_CANCELED_SQLSTATE:
         return OutcomeReason.TIMEOUT
@@ -753,8 +763,9 @@ def _cap_rows(
     to their `str()` form so `QueryResult.rows` is JSON-storable. Byte
     accounting uses `json.dumps(default=str)` which mirrors that coercion.
 
-    First row is always kept even if it alone exceeds BYTES_LIMIT — caller
-    can't see the truncation hint until at least one row lands.
+    The first row is always kept, so that the agent sees what the query returns. If it
+    alone exceeds BYTES_LIMIT, its cells are cut from there on: an aggregate sliced into
+    columns could otherwise return a whole table in one row.
     """
     total_cap = mcp_sql_config()["LIMITS"]["BYTES_LIMIT"]
     out: list[list[Cell]] = []
@@ -762,13 +773,48 @@ def _cap_rows(
     truncated = False
     for row in rows:
         capped: list[Cell] = [_cap_cell(v) for v in row]
-        row_bytes = len(json.dumps(capped, default=str).encode("utf-8"))
-        if out and total + row_bytes > total_cap:
+        row_bytes = _sent_bytes(capped)
+        if total + row_bytes > total_cap:
             truncated = True
-            break
+            if out:
+                break
+            capped = _cut_row(capped, total_cap)
+            row_bytes = _sent_bytes(capped)
         out.append(capped)
         total += row_bytes
     return out, total, truncated
+
+
+def _sent_bytes(value: object) -> int:
+    """As `fencing` sends it: ASCII escapes would count `č` as 6 bytes."""
+    return len(json.dumps(value, default=str, ensure_ascii=False).encode("utf-8"))
+
+
+def _cut_row(row: list[Cell], max_bytes: int) -> list[Cell]:
+    """`row`, with only the truncation mark in each cell after `max_bytes`.
+
+    The cell at the limit keeps what fits. NULL stays: it is no data, and a mark would
+    say that there was some.
+    """
+    out: list[Cell] = []
+    left = max_bytes - len("[]")
+    for cell in row:
+        fits = cell is None or _sent_bytes(cell) <= left
+        out.append(cell if fits else _cut(str(cell), max(left - len('""'), 0)))
+        left -= _sent_bytes(out[-1]) + len(", ")
+    return out
+
+
+def _utf8_len(text: str) -> int:
+    return len(text.encode("utf-8", "surrogatepass"))
+
+
+def _cut(text: str, max_bytes: int) -> str:
+    """`text`, cut to `max_bytes` of UTF-8 and marked if it is longer."""
+    if _utf8_len(text) <= max_bytes:
+        return text
+    kept = text.encode("utf-8", "surrogatepass")[:max_bytes]
+    return kept.decode("utf-8", "ignore") + TRUNCATION_MARK
 
 
 def _cap_cell(value: object) -> Cell:
@@ -776,6 +822,4 @@ def _cap_cell(value: object) -> Cell:
     if value is None or isinstance(value, (bool, int, float)):
         return value
     text = value if isinstance(value, str) else str(value)
-    if len(text.encode("utf-8")) > PER_CELL_BYTE_CAP:
-        return text[:PER_CELL_BYTE_CAP] + TRUNCATION_MARK
-    return text
+    return _cut(text, PER_CELL_BYTE_CAP)

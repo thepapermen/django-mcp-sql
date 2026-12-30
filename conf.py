@@ -218,6 +218,21 @@ DEFAULTS: dict[str, Any] = {
     # so `ACCESS_TOKEN_EXPIRE_SECONDS` is the re-consent interval. See
     # docs/oauth.md "Refresh tokens (opt-in)".
     "REFRESH_TOKEN_MAX_AGE_SECONDS": 0,
+    # Per-user volume alerts: `{measure: {window_seconds: threshold}}`, see
+    # `observability`. A measure that a consumer leaves out keeps this default;
+    # one set to `{}` is off. Read it through `volume_alert_thresholds()` only: the
+    # settings object does not merge the two. Rows: 20 queries an hour that return the
+    # README's `HARD_LIMIT` of 100. From 5,000 on, `allowed` would fire first.
+    # Bytes: about what so many short rows take (some 65 bytes each), so it fires
+    # first on long texts and on aggregates, which put many records in a row.
+    # Tool calls: twice the queries, as agents often call a small tool once per item.
+    "VOLUME_ALERT_THRESHOLDS": {
+        "allowed": {3600: 50, 86400: 150},
+        "rejected": {3600: 50, 86400: 150},
+        "rows": {3600: 2_000, 86400: 6_000},
+        "bytes": {3600: 128 * 1024, 86400: 384 * 1024},
+        "tool_calls": {3600: 100, 86400: 300},
+    },
     # === OAuth identifiers ===
     #
     # Canonical `Application.name` for the curated migration-0005 OAuth
@@ -601,11 +616,19 @@ def supported_grant_types() -> list[str]:
     ]
 
 
+def volume_alert_thresholds() -> dict[str, dict[int, int]]:
+    """`MCP_SQL["VOLUME_ALERT_THRESHOLDS"]` over the defaults, by measure."""
+    return {
+        **DEFAULTS["VOLUME_ALERT_THRESHOLDS"],
+        **mcp_sql_config().get("VOLUME_ALERT_THRESHOLDS", {}),
+    }
+
+
 def mcp_sql_config() -> "McpSqlSettings":
     """Typed view of the raw `settings.MCP_SQL` dict.
 
     The required keys that carry no in-package default (LIMITS,
-    BAN_SELECT_STAR, VOLUME_ALERT_THRESHOLDS, BAD_TOKEN_IP_*) are read
+    BAN_SELECT_STAR, BAD_TOKEN_IP_*) are read
     straight from `settings.MCP_SQL` rather than through the defaulting
     `mcp_sql_settings` accessor; `validate_mcp_sql_settings` has already
     pinned their shape to `McpSqlSettings` at startup, so this casts the
