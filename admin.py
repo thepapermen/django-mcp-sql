@@ -143,10 +143,16 @@ class MCPQueryLogAdmin(_ReadOnlyModelAdmin):
         "row_count",
         "truncated",
         "duration_ms",
+        "application_name",
         "client_ip",
     )
     list_filter = ("decision", "tool", "truncated", _ProfileListFilter)
-    search_fields = (_USER_LOOKUP, "rejection_reason", "client_ip")
+    search_fields = (
+        _USER_LOOKUP,
+        "rejection_reason",
+        "application_name",
+        "client_ip",
+    )
     list_select_related = ("user",)
     change_list_template = "admin/mcp_sql/mcpquerylog_change_list.html"
 

@@ -8,7 +8,7 @@ preventing silent-consent token theft) and a loopback-only
 import json
 import secrets
 from http import HTTPStatus
-from urllib.parse import urlparse
+from typing import Any
 
 from django.http import HttpRequest
 from django.http import JsonResponse
@@ -20,17 +20,15 @@ from mcp_sql import throttle
 from mcp_sql.conf import mcp_sql_config
 from mcp_sql.conf import mcp_sql_settings
 from mcp_sql.conf import supported_grant_types
+from mcp_sql.consts import client_name_suffix
+from mcp_sql.consts import is_loopback_redirect
+from mcp_sql.models import CLIENT_REDIRECT_MAX_LENGTH
 from oauth2_provider.models import Application
 
-# RFC 8252 §7.3 specifies `127.0.0.1` and `[::1]` as the loopback hostnames
-# and "SHOULD NOT" `localhost`. In practice Anthropic's MCP SDK, Google's
-# native-app OAuth, GitHub's, etc. all use `http://localhost:<port>`, and
-# dynamically-registered Applications store the exact URI they provided,
-# so DOT's path-exact matching at `/o/authorize/` and `/o/token/` works
-# uniformly for any of the three hostnames. We accept all three rather
-# than break interop on a SHOULD that the broader OAuth ecosystem
-# universally ignores.
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+# Real clients send one to three. The length is that of the list as DOT stores it,
+# and fits the audit column (`models.CLIENT_REDIRECT_MAX_LENGTH`).
+_MAX_REDIRECT_URIS = 10
+_MAX_CLIENT_NAME_ECHO = 200
 
 
 def _error(
@@ -43,19 +41,28 @@ def _error(
     )
 
 
-def _is_loopback_redirect(uri: str) -> bool:
-    parsed = urlparse(uri)
-    if parsed.scheme != "http":
-        # RFC 8252 §7.3 — loopback uses http (no CA issues certs for 127.0.0.1).
-        return False
-    if parsed.username or parsed.password:
-        # Reject a userinfo component (`http://user:pass@127.0.0.1/cb`): the
-        # host is still loopback, so the bare hostname check below would pass,
-        # but the userinfo is attacker-chosen and would be stored verbatim on
-        # the Application. Refuse it so a registered redirect URI is exactly
-        # scheme + host + port + path with nothing to smuggle.
-        return False
-    return parsed.hostname in _LOOPBACK_HOSTS
+def _is_list_of_strings(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def _problem_with_redirect_uris(redirect_uris: object) -> str | None:
+    if not isinstance(redirect_uris, list) or not redirect_uris:
+        return "redirect_uris must be a non-empty array of URI strings"
+    if len(redirect_uris) > _MAX_REDIRECT_URIS:
+        return f"redirect_uris must list at most {_MAX_REDIRECT_URIS} URIs"
+    for uri in redirect_uris:
+        if not isinstance(uri, str) or not is_loopback_redirect(uri):
+            return (
+                f"redirect_uri {uri!r} is not a loopback URI "
+                "(must be http://127.0.0.1, http://[::1], or http://localhost "
+                "with an optional port and path)"
+            )
+    if len(" ".join(redirect_uris)) > CLIENT_REDIRECT_MAX_LENGTH:
+        return (
+            f"redirect_uris must be at most {CLIENT_REDIRECT_MAX_LENGTH} characters "
+            "in all"
+        )
+    return None
 
 
 def _registration_response(
@@ -95,26 +102,15 @@ def register_client(request):  # noqa: PLR0911 — each validation produces a di
     """RFC 7591 §3 client registration endpoint."""
     try:
         body = json.loads(request.body)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):  # not JSON, not UTF-8, or nested too deeply
         return _error("invalid_client_metadata", "Request body is not valid JSON")
 
     if not isinstance(body, dict):
         return _error("invalid_client_metadata", "Request body must be a JSON object")
 
-    redirect_uris = body.get("redirect_uris")
-    if not isinstance(redirect_uris, list) or not redirect_uris:
-        return _error(
-            "invalid_redirect_uri",
-            "redirect_uris must be a non-empty array of URI strings",
-        )
-    for uri in redirect_uris:
-        if not isinstance(uri, str) or not _is_loopback_redirect(uri):
-            return _error(
-                "invalid_redirect_uri",
-                f"redirect_uri {uri!r} is not a loopback URI "
-                "(must be http://127.0.0.1, http://[::1], or http://localhost "
-                "with an optional port and path)",
-            )
+    redirect_uris: Any = body.get("redirect_uris")
+    if problem := _problem_with_redirect_uris(redirect_uris):
+        return _error("invalid_redirect_uri", problem)
 
     # The client may request a superset of what we actually support
     # (Anthropic's MCP SDK sends `authorization_code` + `refresh_token`,
@@ -125,12 +121,20 @@ def register_client(request):  # noqa: PLR0911 — each validation produces a di
     # request so a client asking for ONLY `client_credentials` (i.e.
     # not the OAuth 2.1 native-app pattern) is refused outright.
     requested_grant_types = body.get("grant_types", ["authorization_code"])
+    requested_response_types = body.get("response_types", ["code"])
+    if not (
+        _is_list_of_strings(requested_grant_types)
+        and _is_list_of_strings(requested_response_types)
+    ):
+        return _error(
+            "invalid_client_metadata",
+            "grant_types and response_types must be arrays of strings",
+        )
     if "authorization_code" not in requested_grant_types:
         return _error(
             "invalid_client_metadata",
             "grant_types must include 'authorization_code'",
         )
-    requested_response_types = body.get("response_types", ["code"])
     if "code" not in requested_response_types:
         return _error(
             "invalid_client_metadata",
@@ -146,10 +150,16 @@ def register_client(request):  # noqa: PLR0911 — each validation produces a di
             "Only token_endpoint_auth_method='none' is supported (public client)",
         )
 
-    client_name = body.get("client_name") or "Unnamed MCP client"
-    # PREFIX carries the trailing dash; the joined form is
-    # `mcp-sql-<urlsafe16>` (no double-dash).
-    client_id = f"{mcp_sql_settings.APPLICATION_NAME_PREFIX}{secrets.token_urlsafe(16)}"
+    claimed_name = body.get("client_name")
+    if not isinstance(claimed_name, str):
+        claimed_name = ""
+    client_name = claimed_name[:_MAX_CLIENT_NAME_ECHO] or "Unnamed MCP client"
+    # PREFIX carries the trailing dash: `mcp-sql-<urlsafe16>.claude-code`, or without
+    # the last part (`consts.client_name_suffix`).
+    client_id = (
+        f"{mcp_sql_settings.APPLICATION_NAME_PREFIX}{secrets.token_urlsafe(16)}"
+        f"{client_name_suffix(claimed_name)}"
+    )
 
     # Silent per-IP block (shared with the bad-token throttle on `/mcp/sql/`;
     # same `BAD_TOKEN_IP_THRESHOLD` / `_WINDOW_SECONDS` knobs, scope-separated

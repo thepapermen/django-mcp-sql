@@ -1,18 +1,18 @@
-"""Signal receivers: revoke MCP tokens on user_logged_out (every MCP
-Application's tokens, so tool-surface tokens too); provision the per-profile
-and per-tool-surface groups/permissions on post_migrate; alert (Sentry ERROR)
-when a user is added to an MCP profile group (and, layered on top, when the
+"""Signal receivers: revoke MCP tokens on user_logged_out and on a password
+change (every MCP Application's tokens, so tool-surface tokens too); provision the
+per-profile and per-tool-surface groups/permissions on post_migrate; alert (Sentry
+ERROR) when a user is added to an MCP profile group (and, layered on top, when the
 addition leaves them in >1 profile = ambiguous) or to a tool-surface group;
 log a WARNING on grants drift after
 post_migrate (advisory only — apply happens via `mcp_sql_grants --apply`).
 See `docs/architecture.md` file-map row for `signals.py`."""
 
 import logging
-from typing import TYPE_CHECKING
 from typing import Any
 
 from django.apps import AppConfig
 from django.contrib.auth import get_user_model
+from django.contrib.auth.base_user import AbstractBaseUser
 from django.contrib.auth.models import Group
 from django.contrib.auth.signals import user_logged_out
 from django.db import DatabaseError
@@ -22,6 +22,8 @@ from django.db import transaction
 from django.db.models import Q
 from django.db.models.signals import m2m_changed
 from django.db.models.signals import post_migrate
+from django.db.models.signals import post_save
+from django.db.models.signals import pre_save
 from django.dispatch import receiver
 from django.http import HttpRequest
 from django.utils import timezone
@@ -30,10 +32,8 @@ from mcp_sql.grants import GrantsReconcileError
 from mcp_sql.grants import reconcile_grants
 from mcp_sql.models import MCPAuthRejectionLog
 from mcp_sql.models import MCPRefreshTokenFamily
+from mcp_sql.models import storable_ip
 from mcp_sql.schemas import AuthRejectionReason
-
-if TYPE_CHECKING:
-    from django.contrib.auth.models import AbstractBaseUser
 
 logger = logging.getLogger(__name__)
 
@@ -62,9 +62,69 @@ def revoke_mcp_tokens_on_logout(
     client_ip = request.META.get("REMOTE_ADDR") if request is not None else None
     logged_out_at = timezone.now()
     transaction.on_commit(
-        lambda: _revoke_and_audit_on_logout(
-            user=user, client_ip=client_ip, logged_out_at=logged_out_at
+        lambda: _revoke_and_audit(
+            user=user,
+            client_ip=client_ip,
+            started_at=logged_out_at,
+            reason=AuthRejectionReason.SESSION_LOGOUT,
         )
+    )
+
+
+def _is_user_with_password(instance: object) -> bool:
+    # Not every `AbstractBaseUser`: a project may have a second model of people with
+    # passwords, whose keys mean other people. A proxy of the user model counts, so
+    # the receivers cannot be connected with `sender=User`.
+    return isinstance(instance, User) and isinstance(instance, AbstractBaseUser)
+
+
+@receiver(pre_save)
+def note_password_change(
+    sender: object,
+    instance: Any,
+    raw: bool,  # noqa: FBT001 — the signal's own argument
+    using: str,
+    update_fields: "frozenset[str] | None",
+    **kwargs: object,
+) -> None:
+    if not _is_user_with_password(instance):
+        return
+    instance._mcp_sql_password_changed = False
+    if (
+        raw
+        or instance.pk is None
+        or "password" in instance.get_deferred_fields()
+        or (update_fields is not None and "password" not in update_fields)
+    ):
+        return
+    stored = User._base_manager.using(using).filter(pk=instance.pk)
+    instance._mcp_sql_password_changed = stored.exclude(
+        password=instance.password
+    ).exists()
+
+
+@receiver(post_save)
+def revoke_mcp_tokens_on_password_change(
+    sender: object, instance: Any, using: str, **kwargs: object
+) -> None:
+    """As a logout does. Django ends the user's other sessions on this as well.
+
+    A login that upgrades the stored hash is a change too: once per user after the
+    hasher or its iterations change. `QuerySet.update()` and raw SQL send no signal.
+    """
+    if not _is_user_with_password(instance) or not instance.__dict__.pop(
+        "_mcp_sql_password_changed", False
+    ):
+        return
+    changed_at = timezone.now()
+    transaction.on_commit(
+        lambda: _revoke_and_audit(
+            user=instance,
+            client_ip=None,
+            started_at=changed_at,
+            reason=AuthRejectionReason.PASSWORD_CHANGED,
+        ),
+        using=using,
     )
 
 
@@ -110,13 +170,13 @@ def _delete_mcp_tokens(user: "AbstractBaseUser") -> int:
         return int(refresh_deleted + access_deleted)
 
 
-def _revoke_and_audit_on_logout(*, user, client_ip, logged_out_at):
+def _revoke_and_audit(*, user, client_ip, started_at, reason):
     """Best-effort post-commit MCP token revocation + a forensic audit row.
 
-    Runs after the logout transaction commits. Both the delete and the
-    audit write are wrapped so a DB blip is logged (Sentry via
-    `logger.exception`) rather than surfacing as a 500 on an already-
-    completed logout.
+    Runs after the logout or the password change commits. Both the delete and
+    the audit write are wrapped so a DB blip is logged (Sentry via
+    `logger.exception`) rather than surfacing as a 500 on something already
+    done.
     """
     try:
         for attempt in range(1, _REVOKE_ATTEMPTS + 1):
@@ -127,11 +187,13 @@ def _revoke_and_audit_on_logout(*, user, client_ip, logged_out_at):
                 if attempt == _REVOKE_ATTEMPTS:
                     raise
     except DatabaseError:
-        logger.exception("Failed to revoke MCP tokens on logout for user %s", user.pk)
+        logger.exception(
+            "Failed to revoke MCP tokens (%s) for user %s", reason, user.pk
+        )
         return
     if not deleted:
         return
-    logger.info("Revoked %d MCP token(s) on logout for user %s", deleted, user.pk)
+    logger.info("Revoked %d MCP token(s) (%s) for user %s", deleted, reason, user.pk)
     # Record the revocation in the access-ending audit table alongside the
     # per-request gate denials, so the timeline of why a user lost MCP
     # access is complete.
@@ -140,15 +202,15 @@ def _revoke_and_audit_on_logout(*, user, client_ip, logged_out_at):
             user=user,
             token_pk="",
             application_name="",
-            reason=AuthRejectionReason.SESSION_LOGOUT,
-            error=f"Revoked {deleted} MCP token(s) on logout",
-            client_ip=client_ip,
-            started_at=logged_out_at,
+            reason=reason,
+            error=f"Revoked {deleted} MCP token(s)",
+            client_ip=storable_ip(client_ip),
+            started_at=started_at,
         )
     except DatabaseError:
         logger.exception(
-            "Revoked MCP tokens on logout for user %s but failed to write the "
-            "audit row",
+            "Revoked MCP tokens (%s) for user %s but failed to write the audit row",
+            reason,
             user.pk,
         )
 

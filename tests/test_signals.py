@@ -328,17 +328,20 @@ class TestSignalDatabaseErrorResilience:
 
     def test_token_delete_db_error_is_swallowed(self, monkeypatch, caplog):
         from django.db import DatabaseError
-        from mcp_sql.signals import _revoke_and_audit_on_logout
+        from mcp_sql.signals import _revoke_and_audit
         from oauth2_provider.models import AccessToken
 
         user = UserFactory()
         manager = _mgr(filter_delete_side_effect=DatabaseError("boom"))
         monkeypatch.setattr(AccessToken, "objects", manager)
         with caplog.at_level(logging.ERROR):
-            _revoke_and_audit_on_logout(
-                user=user, client_ip="1.2.3.4", logged_out_at=timezone.now()
+            _revoke_and_audit(
+                user=user,
+                client_ip="1.2.3.4",
+                started_at=timezone.now(),
+                reason="session_logout",
             )
-        assert "Failed to revoke MCP tokens on logout" in caplog.text
+        assert "Failed to revoke MCP tokens (session_logout)" in caplog.text
 
     def test_revocation_runs_again_after_a_deadlock(self, monkeypatch, caplog):
         import mcp_sql.signals as signals_mod
@@ -354,8 +357,11 @@ class TestSignalDatabaseErrorResilience:
 
         monkeypatch.setattr(signals_mod, "_delete_mcp_tokens", delete)
         with caplog.at_level(logging.ERROR):
-            signals_mod._revoke_and_audit_on_logout(
-                user=UserFactory(), client_ip=None, logged_out_at=timezone.now()
+            signals_mod._revoke_and_audit(
+                user=UserFactory(),
+                client_ip=None,
+                started_at=timezone.now(),
+                reason="session_logout",
             )
         assert len(calls) == 2
         assert not caplog.records
@@ -363,7 +369,7 @@ class TestSignalDatabaseErrorResilience:
     def test_audit_write_db_error_is_swallowed(self, monkeypatch, caplog):
         import mcp_sql.signals as signals_mod
         from django.db import DatabaseError
-        from mcp_sql.signals import _revoke_and_audit_on_logout
+        from mcp_sql.signals import _revoke_and_audit
         from oauth2_provider.models import AccessToken
 
         user = UserFactory()
@@ -375,8 +381,11 @@ class TestSignalDatabaseErrorResilience:
         audit.create.side_effect = DatabaseError("audit down")
         monkeypatch.setattr(signals_mod.MCPAuthRejectionLog, "objects", audit)
         with caplog.at_level(logging.ERROR):
-            _revoke_and_audit_on_logout(
-                user=user, client_ip=None, logged_out_at=timezone.now()
+            _revoke_and_audit(
+                user=user,
+                client_ip=None,
+                started_at=timezone.now(),
+                reason="session_logout",
             )
         assert "failed to write the audit row" in caplog.text
 

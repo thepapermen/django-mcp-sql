@@ -1,4 +1,4 @@
-"""Request-body size cap for the package's OAuth endpoints.
+"""Request-body size cap and NUL check for the package's OAuth endpoints.
 
 The MCP transport endpoint (`/mcp/sql/`) is capped separately, and higher,
 in `auth.MCPOAuth2Authentication` — its body carries the agent's SQL query,
@@ -16,8 +16,11 @@ larger body through. A request can only get N bytes read by declaring >= N,
 which this rejects — declaring less just truncates the sender's own payload.
 """
 
+import base64
+import binascii
 import functools
 from typing import TYPE_CHECKING
+from typing import Any
 
 from django.http import HttpRequest
 from django.http import HttpResponse
@@ -77,3 +80,38 @@ def cap_request_body(
         return wrapper
 
     return decorator
+
+
+def _has_nul(request: HttpRequest) -> bool:
+    for params in (request.GET, request.POST):
+        for name, values in params.lists():
+            if any("\x00" in text for text in (name, *values)):
+                return True
+    scheme, _, credentials = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "basic":
+        return False
+    try:
+        decoded = base64.b64decode(credentials)
+    except (ValueError, binascii.Error):
+        return False  # DOT refuses it as well
+    return b"\x00" in decoded or b"%00" in decoded  # DOT unquotes it once more
+
+
+def refuse_nul(
+    view: "Callable[..., Any]",
+) -> "Callable[..., Any]":
+    """Answer 400 to a NUL character in a parameter or in Basic credentials.
+
+    PostgreSQL cannot store or look one up, so DOT's views fail with a 500, most of
+    them for callers who are not signed in.
+    """
+
+    @functools.wraps(view)
+    def wrapper(request, *args, **kwargs):
+        if _has_nul(request):
+            return HttpResponse(
+                "NUL character in the request.", status=400, content_type="text/plain"
+            )
+        return view(request, *args, **kwargs)
+
+    return wrapper

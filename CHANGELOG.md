@@ -17,6 +17,16 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 - **An alert on tool-surface calls, on by default**: `"tool_calls"` in the same setting,
   100 an hour and 300 a day per user, over all surfaces. It also counts calls that
   `CALL_LIMIT` refused. Alert only; what a tool returns is not measured.
+- **Audit rows name the OAuth client**: `MCPQueryLog.application_name`, shown and
+  searchable in the admin (`MCPAuthRejectionLog` had it already). Migration `0015`; rows
+  from before it have NULL. A client that registers itself with a name gets it at the end
+  of its id, `mcp-sql-<22 characters>.claude-code`: lower case, letters, digits and `-`, at
+  most 32 characters, only when the name is ASCII. **The name is what the client says, not
+  proof of who it is**; only the part before the `.` identifies it. If you go back to an
+  older version, clients with a name are refused there and must register again.
+- **The consent page shows which client asks and where the access will be sent.** If you
+  override `mcp_sql/authorize.html`, add `{{ client_label }}` and
+  `{{ client_destination }}` to your template, or your users will not see them.
 - The admin usage summary shows returned rows and bytes per user, and has a
   second table for a calendar month. Below them: the alert limits, and how many rows or
   pages of text they are. With tool surfaces, their calls have a column of their own and
@@ -24,6 +34,15 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **A password change ends the user's MCP access**, as a logout does: tokens, refresh
+  tokens and pending codes are deleted, with a `password_changed` row in
+  `MCPAuthRejectionLog`. A login that upgrades the stored password hash counts as a change,
+  so expect one reconnect per user after you change the hasher or a Django release raises
+  its iterations. Not noticed: `QuerySet.update()`, `bulk_update()`, `loaddata` and raw SQL.
+- **`/o/token/` refuses the device-code grant**, for every OAuth client in the project. The
+  package never offered it; if you use django-oauth-toolkit's device sign-in for clients of
+  your own, give them a token URL of their own.
+- `/o/register` accepts at most 10 `redirect_uris`, of 1,024 characters in all.
 - `VOLUME_ALERT_THRESHOLDS` is optional, and **a measure that you leave out now has its
   default instead of being off**. To turn one off, set it to `{}`: `{"rows": {}}`. An
   empty `VOLUME_ALERT_THRESHOLDS` used to mean no alerts and now means all defaults; for
@@ -56,6 +75,47 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **A self-registered client could add an address on another computer.** `/o/register`
+  accepts only addresses on the user's own computer, but took
+  `"http://127.0.0.1/cb http://evil.example/"` for one address, and django-oauth-toolkit
+  then read it as two. Anyone could register such a client; a user who approved it on the
+  consent page would have sent their access there. 0.2.0b1 and earlier are affected. Such
+  clients are refused now, those registered before included, and their tokens too
+  (`bad_application`). To look for them, in the Django shell:
+
+  ```python
+  from mcp_sql.consts import is_mcp_application, is_self_registered_name
+  from mcp_sql.models import MCPQueryLog
+  from oauth2_provider.models import AccessToken, Application
+
+  bad = [
+      app
+      for app in Application.objects.filter(name__startswith="mcp-sql-")
+      if is_self_registered_name(app.name) and not is_mcp_application(app)
+  ]
+  [(app.name, app.redirect_uris) for app in bad]
+  AccessToken.objects.filter(application__in=bad).values("user_id", "created")
+  MCPQueryLog.objects.filter(client_redirect__in=[app.redirect_uris for app in bad])
+  ```
+
+  An empty first list means that none is stored. The last query cannot show calls of a
+  client whose addresses are longer than 1,024 characters: those left no row (see below).
+- **`/o/token/` told anyone whether a user's password is right**, without signing in and
+  past your login protection: with `grant_type=password`, a right and a wrong password got
+  different answers. No token was issued. 0.2.0b1 and earlier are affected. MCP clients
+  now get the same answer for both; password clients of your own work as before.
+- **A client could hide its calls from the audit log** by registering more than 1,024
+  characters of addresses: its rows did not fit, and queries ran without one. The text is
+  cut now.
+- **Audit rows were lost, or the request failed, when `REMOTE_ADDR` was not one address**,
+  such as a forwarded list. The row now has an empty `client_ip`.
+- A `GET` on `/mcp/sql/` opened a stream that never ended and kept a worker busy. The
+  endpoint takes only `POST` now.
+- Malformed requests to `/o/authorize/`, `/o/token/`, `/o/revoke_token/` and `/o/register`
+  that ended in a 500, most of them possible without signing in, now get a 400: a NUL
+  character, deeply nested or non-UTF-8 JSON, wrong types.
+- Only `S256` PKCE is accepted, as the discovery document says. `plain` was accepted too.
+- A "prefix" cloud client no longer accepts a backslash in the path of its redirect.
 - **A query could list the names of every table, view, column, type and role in the
   database**, with their comments, whatever the whitelist and the grants said. No rows
   or values. 0.2.0b1 and earlier are affected. The types and functions that did it are

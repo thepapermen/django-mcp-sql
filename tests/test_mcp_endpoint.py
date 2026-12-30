@@ -15,6 +15,7 @@ from django.urls import reverse
 from django.utils import timezone
 from mcp_sql import fencing
 from mcp_sql.conf import Profile
+from mcp_sql.models import AuditedClient
 from mcp_sql.models import MCPAuthRejectionLog
 from mcp_sql.schemas import ToolName
 from mcp_sql.views.mcp_endpoint import _SERVER_INSTRUCTIONS
@@ -151,7 +152,7 @@ class TestBuildMcpServer:
                 "tool": ToolName.LIST_TABLES,
                 "token_id": "t1",
                 "client_ip": "127.0.0.1",
-                "client_redirect": "",
+                "client": None,
             }
         ]
 
@@ -204,9 +205,12 @@ class TestBuildMcpServer:
         from mcp_sql.schemas import QueryResult
 
         captured: dict = {}
+        claude = AuditedClient(
+            "mcp-sql-cloud.claude", "https://claude.ai/api/mcp/auth_callback"
+        )
 
         def fake_run_query(  # noqa: PLR0913
-            *, user, profile, raw_sql, limit, token_id, client_ip, client_redirect
+            *, user, profile, raw_sql, limit, token_id, client_ip, client
         ):
             captured.update(
                 user=user,
@@ -215,7 +219,7 @@ class TestBuildMcpServer:
                 limit=limit,
                 token_id=token_id,
                 client_ip=client_ip,
-                client_redirect=client_redirect,
+                client=client,
             )
             return QueryResult(row_count=0)
 
@@ -228,7 +232,7 @@ class TestBuildMcpServer:
             profile=_DEFAULT_PROFILE,
             token_id="tok-42",  # noqa: S106 — opaque DB id, not a credential
             client_ip="10.0.0.7",
-            client_redirect="https://claude.ai/api/mcp/auth_callback",
+            client=claude,
         )
         run_query = server._tool_manager.get_tool("run_query").fn
         # `run_query` is `async def` so the FastMCP SDK can `await` it from
@@ -248,7 +252,7 @@ class TestBuildMcpServer:
         assert captured["limit"] == 5
         assert captured["token_id"] == "tok-42"
         assert captured["client_ip"] == "10.0.0.7"
-        assert captured["client_redirect"] == "https://claude.ai/api/mcp/auth_callback"
+        assert captured["client"] is claude
 
 
 @pytest.mark.django_db

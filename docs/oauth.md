@@ -85,8 +85,13 @@ and refuses to authenticate against an AS that doesn't. The AS metadata
 exposes `/o/register` at this slot; the view at
 `views/registration.py` accepts anonymous JSON POST,
 validates that every `redirect_uris` entry is an RFC 8252 §7.3 loopback URI
-(`127.0.0.1` or `[::1]`, http only), and creates a public-client
-Application named `mcp-sql-<urlsafe-token>`.
+(`127.0.0.1`, `[::1]` or `localhost`, http only; at most 10 of them, 1,024 characters
+in all), and creates a public-client Application named
+`mcp-sql-<urlsafe-token>`. If the client sends an ASCII `client_name`, the id
+ends with it: `mcp-sql-<urlsafe-token>.claude-code`. That tells you which program
+it says it is, in the audit log; anyone can register under any name, so do not
+trust it. The consent page does not show it. A self-registered client with a
+stored address elsewhere is refused at every endpoint.
 
 **What Claude Code does on first `claude mcp add` + tool use**:
 
@@ -339,8 +344,8 @@ materializes one curated `Application` per entry: public / PKCE,
 `authorization_code`, **no secret**, and — like every client —
 `skip_authorization=False` (consent required). The `mcp-sql-` prefix on the `client_id` means logout
 revocation already covers these tokens; the `.` after `cloud` keeps the id
-disjoint from DCR's `mcp-sql-<22 url-safe chars>` shape (a `.` is not in the
-url-safe-base64 alphabet).
+disjoint from DCR's `mcp-sql-<22 url-safe chars>` shape, with or without a name
+after it: `cloud` is not 22 characters long.
 
 **Recognition is settings-gated (fail-closed).** A cloud client is accepted
 only while its entry is present in `CLOUD_CLIENTS`. Remove the entry (and
@@ -406,12 +411,13 @@ that outlives the originating tab, or leave `SESSION_MODEL` unset for
 cloud-heavy deployments. This is a recommendation only — the package neither
 warns nor errors on the combination.
 
-**Audit.** Both audit tables carry `client_redirect`: the **issued** redirect
+**Audit.** Both audit tables carry `application_name`, the client's id, and `client_redirect`: the **issued** redirect
 URI captured from the token's Application (ground truth — the auth URL cannot
 lie), not the operator-set label. For an exact client it is the true callback;
 for a prefix client it is the provisioned host+prefix. Both queries
 (`MCPQueryLog`) and rejections (`MCPAuthRejectionLog`) record it, so a cloud
-client's activity stays attributable in the logs.
+client's activity stays attributable in the logs. More than 1,024 characters are cut,
+with `…[truncated]` at the end.
 
 **Troubleshooting — "your account was authorized, but … returned an error
 when connecting".** If the OAuth dance succeeds (you logged in + consented)
@@ -563,7 +569,7 @@ By urgency:
 |---|---|---|
 | User-driven | The user logs out of the web app | `user_logged_out` signal deletes the user's MCP-purpose tokens — the canonical `mcp-sql` Application, every DCR-minted `mcp-sql-<token>` client, **and** every settings-declared `mcp-sql-cloud.<name>` client (all covered by `Q(application__name="mcp-sql") \| Q(application__name__startswith="mcp-sql-")`) |
 | Operator, keep cohort | `python manage.py shell -c "from oauth2_provider.models import AccessToken, Grant, RefreshToken; [m.objects.filter(user__email='alice@example.com').delete() for m in (Grant, RefreshToken, AccessToken)]"` | Outstanding tokens dropped in < 1 s; user can re-OAuth |
-| Password compromised | Change it, **then** run the snippet above (or have the user log out) | Changing a password revokes no MCP token by itself |
+| Password compromised | Change it | Same as a logout: the user's MCP tokens and pending codes are deleted, with a `password_changed` row in `MCPAuthRejectionLog`. Only a change through `save()` of the user model is noticed, which is what Django's own forms, the admin and django-allauth do; after `QuerySet.update()`, `bulk_update()`, `loaddata` or raw SQL, run the snippet above. If the database fails at that moment, an ERROR is logged and the tokens stay |
 | Operator, kick out | Remove from `mcp_sql_users` group (admin) | Outstanding tokens still exist in DB but `MCPOAuth2Authentication` re-checks the perm on every request and rejects. Combine with the token-delete shell snippet for a clean state. |
 
 The 6 h hard cap on `access_token` lifetime is the worst-case fallback:
@@ -609,9 +615,8 @@ OAUTH2_PROVIDER = {
   with the access tokens, and every MCP request re-checks the account, MFA, the
   assignment and the opt-in session gate. A refresh by a user who is inactive or
   no longer assigned is refused and ends that sign-in: given access again, they
-  consent again. (One that no client tried to refresh meanwhile continues.) **A password change revokes
-  nothing**, neither access nor refresh tokens; use the snippet under
-  [Revoking access](#revoking-access).
+  consent again. (One that no client tried to refresh meanwhile continues.) A
+  password change deletes them as well, see [Revoking access](#revoking-access).
 - **`REFRESH_TOKEN_EXPIRE_SECONDS`** is django-oauth-toolkit's own idle limit,
   for every OAuth client in the project: a sign-in left unused that long after
   its last access token expired is over. It may be shorter than the cap. It is
@@ -985,6 +990,9 @@ control so none is a live exposure:
 - **Expired-token / audit-table retention.** Token rows past their 6 h
   expiry and old `MCPQueryLog` / `MCPAuthRejectionLog` rows are not
   auto-pruned. Negligible DB load until the cohort grows substantially.
+- **A consent form changed by hand** by the signed-in user can still end in a 500
+  (an unknown client, a `nonce` over 255 characters) or, with Cancel, redirect to an
+  address of their choice. It needs their own CSRF token, so nobody else can send it.
 - **"Application bound to creating user" (full anti-phishing defense).** The
   consent screen (see [Every client requires
   consent](#every-client-requires-consent)) converts the silent-GET

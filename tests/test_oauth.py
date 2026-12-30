@@ -85,28 +85,6 @@ class TestMCPOAuth2ValidatorScopes:
         assert v.validate_scopes("c", [], None, MagicMock()) is False
 
 
-class TestMCPOAuth2ValidatorCodeChallengeMethod:
-    """`validate_code_challenge_method` is pinned to `S256` only.
-
-    oauthlib's default also accepts `plain`, but plain PKCE collapses to no
-    PKCE under verifier leak. The Authorization Server Metadata advertises
-    `S256` only; the validator enforces what the metadata promises.
-    """
-
-    def test_accepts_s256(self):
-        v = MCPOAuth2Validator()
-        assert v.validate_code_challenge_method(MagicMock(), "S256") is True
-
-    def test_rejects_plain(self):
-        v = MCPOAuth2Validator()
-        assert v.validate_code_challenge_method(MagicMock(), "plain") is False
-
-    def test_rejects_unknown_method(self):
-        v = MCPOAuth2Validator()
-        assert v.validate_code_challenge_method(MagicMock(), "S512") is False
-        assert v.validate_code_challenge_method(MagicMock(), "") is False
-
-
 @pytest.mark.django_db
 class TestMCPAuthorizationViewGate:
     """`_enforce_gate` is the issuance gate — exhaustive negative coverage."""
@@ -243,45 +221,6 @@ class TestOAuthTokenEndpointHappyPath:
         assert token_row.application_id == mcp_app.pk
         assert token_row.scope == "mcp:sql"
         assert token_row.expires > timezone.now()
-
-    def test_plain_pkce_is_rejected_at_authorize(self, client, mcp_user, mcp_mfa_on):
-        """`code_challenge_method=plain` at /o/authorize/ must be refused.
-
-        Integration counterpart to the unit test in
-        `TestMCPOAuth2ValidatorCodeChallengeMethod`: proves the override is
-        actually consulted by oauthlib during the live authorize flow.
-        oauthlib only calls `validate_code_challenge_method` here (the
-        method comes in as a query-string parameter); the /o/token/
-        exchange verifies the verifier against the stored method without
-        re-validating the method itself. So /o/authorize/ is where the
-        defense fires, and where a regression would surface.
-        """
-        client.force_login(mcp_user)
-        # Same shape as the happy-path AUTHORIZE_QS in
-        # TestMCPAuthorizationViewLiveGate, but `code_challenge_method=plain`.
-        url = reverse("authorize") + (
-            "?client_id=mcp-sql"
-            "&response_type=code"
-            "&redirect_uri=http%3A%2F%2F127.0.0.1%3A9999"
-            "&code_challenge=any-value-since-the-method-is-rejected-first"
-            "&code_challenge_method=plain"
-        )
-        response = client.get(url)
-        # oauthlib's standard rejection on a PKCE-method validator returning
-        # False is a 302 redirect back to the client with
-        # `?error=invalid_request` (the OAuth error-response shape). A 200
-        # / 400 would still prove the validator didn't approve — but the 302
-        # is the path oauthlib actually takes. We accept anything other than
-        # the happy 302-to-loopback-with-?code= and 5xx.
-        assert response.status_code != HTTPStatus.OK, response.content
-        if response.status_code == HTTPStatus.FOUND:
-            # The error must surface as a redirect with an error param —
-            # NOT as a redirect with a code (which would mean the validator
-            # approved plain).
-            location = response["Location"]
-            assert "code=" not in location, (
-                f"Plain PKCE was approved — Grant minted: {location}"
-            )
 
     def test_token_minted_via_oauth_pipeline_authenticates_against_mcp_view(
         self, client, mcp_user, mcp_app, mcp_mfa_on, mcp_active_session
@@ -566,7 +505,7 @@ class TestMCPAuthorizationViewConsentTemplate:
             "render_to_response",
             lambda self, context, **kw: captured.update(context) or "ok",
         )
-        MCPAuthorizationView().render_to_response({"application": object()})
+        MCPAuthorizationView().render_to_response({})
         assert captured["resource_name"] == mcp_sql_settings.RESOURCE_NAME
 
     def test_render_to_response_does_not_clobber_preset_resource_name(

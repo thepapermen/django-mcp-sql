@@ -30,6 +30,7 @@ from django.http import HttpResponse
 from django.http import HttpResponseNotAllowed
 from django.views.decorators.csrf import csrf_exempt
 from mcp_sql.auth import surface_authentication
+from mcp_sql.models import AuditedClient
 from mcp_sql.surfaces import SurfaceContext
 from mcp_sql.surfaces import build_surface_server
 from mcp_sql.views.mcp_endpoint import _EveryAlias
@@ -71,7 +72,7 @@ def build_surface_endpoint(surface_name: str) -> Callable[[HttpRequest], HttpRes
             # `REMOTE_ADDR` as the SQL transport records it (the consumer's
             # real-IP middleware, if any, has already rewritten it).
             client_ip=request.META.get("REMOTE_ADDR"),
-            client_redirect=token.application.redirect_uris or "",
+            client=AuditedClient.of(token.application),
         )
         server = build_surface_server(ctx)
         wsgi_app = cast(

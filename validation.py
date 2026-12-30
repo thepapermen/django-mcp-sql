@@ -323,7 +323,7 @@ def _validate_cloud_redirect_uri(name: str, match: str, uri: str) -> None:
     must additionally carry a non-root path AND end with `/` — so the runtime
     match is anchored at a segment boundary and a sibling like `.../oauthEVIL`
     cannot slip past `.../oauth`. Mirrors the care in
-    `views/registration.py::_is_loopback_redirect`."""
+    `consts.is_loopback_redirect`."""
     parsed = urlparse(uri)
     problems: list[str] = []
     if parsed.scheme != "https":

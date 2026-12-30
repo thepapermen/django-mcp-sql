@@ -22,10 +22,11 @@ from django.utils import timezone
 from mcp_sql.auth import MCPOAuth2Authentication
 from mcp_sql.conf import mcp_sql_settings
 from mcp_sql.consts import is_mcp_application_name
+from mcp_sql.models import AuditedClient
 from mcp_sql.oauth import MCPOAuth2Validator
 from mcp_sql.oauth import _redirect_under_prefix
 from mcp_sql.schemas import AuthRejectionReason
-from mcp_sql.signals import _revoke_and_audit_on_logout
+from mcp_sql.signals import _revoke_and_audit
 from mcp_sql.signals import provision_mcp_cloud_clients
 from mcp_sql.validation import validate_mcp_sql_settings
 from rest_framework import exceptions
@@ -387,8 +388,11 @@ class TestCloudLogoutRevocation:
 
         _provision(settings, [CLAUDE])
         token = _cloud_token(mcp_user, CLAUDE_CLIENT_ID)
-        _revoke_and_audit_on_logout(
-            user=mcp_user, client_ip=None, logged_out_at=timezone.now()
+        _revoke_and_audit(
+            user=mcp_user,
+            client_ip=None,
+            started_at=timezone.now(),
+            reason="session_logout",
         )
         assert not AccessToken.objects.filter(pk=token.pk).exists()
 
@@ -434,12 +438,13 @@ class TestQueryAuditCarriesRedirect:
             profile=profile,
             raw_sql="SELECT 1",
             limit=0,
-            client_redirect=CLAUDE["REDIRECT_URI"],
+            client=AuditedClient(CLAUDE_CLIENT_ID, CLAUDE["REDIRECT_URI"]),
         )
         assert result.row_count == 0
         row = MCPQueryLog.objects.get()
         assert row.decision == MCPQueryLog.DECISION_ALLOWED
         assert row.client_redirect == CLAUDE["REDIRECT_URI"]
+        assert row.application_name == CLAUDE_CLIENT_ID
 
     def test_misconfig_row_carries_client_redirect(self, db, mcp_user):
         from mcp_sql.executor import ExecutorMisconfiguredError
@@ -454,7 +459,7 @@ class TestQueryAuditCarriesRedirect:
                 user=mcp_user,
                 profile=profile,
                 raw_sql="SELECT 1",
-                client_redirect=CLAUDE["REDIRECT_URI"],
+                client=AuditedClient(CLAUDE_CLIENT_ID, CLAUDE["REDIRECT_URI"]),
             )
         row = MCPQueryLog.objects.get()
         assert row.client_redirect == CLAUDE["REDIRECT_URI"]

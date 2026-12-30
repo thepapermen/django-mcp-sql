@@ -30,6 +30,7 @@ from mcp_sql.conf import ToolSurface
 from mcp_sql.conf import mcp_sql_settings
 from mcp_sql.models import MCPAuthRejectionLog
 from mcp_sql.models import MCPQueryLog
+from mcp_sql.models import storable_ip
 from mcp_sql.oauth import MCPOAuth2Validator
 from mcp_sql.surfaces import SurfaceContext
 from mcp_sql.surfaces import SurfaceServer
@@ -364,6 +365,8 @@ class TestSaveAuthorizationCodeBackstop:
         request = OAuthlibRequest("https://testserver/o/authorize/")
         request.user = user
         request.scopes = scopes
+        request.code_challenge = pkce_pair()[1]
+        request.code_challenge_method = "S256"
         return request
 
     def test_entitled_user_saved(self, tool_surface, surface_user, saved):
@@ -627,11 +630,14 @@ class TestSurfaceTransportAuth:
         assert MCPAuthRejectionLog.objects.get().reason == "no_session"
 
     def test_logout_revokes_surface_tokens(self, tool_surface, surface_access_token):
-        from mcp_sql.signals import _revoke_and_audit_on_logout
+        from mcp_sql.signals import _revoke_and_audit
         from oauth2_provider.models import AccessToken
 
-        _revoke_and_audit_on_logout(
-            user=surface_access_token.user, client_ip=None, logged_out_at=timezone.now()
+        _revoke_and_audit(
+            user=surface_access_token.user,
+            client_ip=None,
+            started_at=timezone.now(),
+            reason="session_logout",
         )
         assert not AccessToken.objects.filter(pk=surface_access_token.pk).exists()
 
@@ -1095,4 +1101,4 @@ def test_audit_arguments_bounded_and_storable():
     ],
 )
 def test_storable_ip(client_ip, stored):
-    assert surfaces._storable_ip(client_ip) == stored
+    assert storable_ip(client_ip) == stored

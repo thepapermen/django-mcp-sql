@@ -22,7 +22,7 @@ from django.urls import reverse
 from django.utils import timezone
 from mcp_sql.models import MCPRefreshTokenFamily
 from mcp_sql.oauth import MCPOAuth2Validator
-from mcp_sql.signals import _revoke_and_audit_on_logout
+from mcp_sql.signals import _revoke_and_audit
 from mcp_sql.tests.conftest import SURFACE_SCOPE
 from mcp_sql.tests.oauth_flow import LOOPBACK
 from mcp_sql.tests.oauth_flow import consent
@@ -53,7 +53,9 @@ def refresh_on(settings):
 
 
 def _logout(user) -> None:
-    _revoke_and_audit_on_logout(user=user, client_ip=None, logged_out_at=timezone.now())
+    _revoke_and_audit(
+        user=user, client_ip=None, started_at=timezone.now(), reason="session_logout"
+    )
 
 
 def _refused(response) -> bool:

@@ -28,6 +28,7 @@ from mcp_sql import fencing
 from mcp_sql import grants
 from mcp_sql.auth import MCPOAuth2Authentication
 from mcp_sql.conf import mcp_sql_settings
+from mcp_sql.models import AuditedClient
 from mcp_sql.schemas import HINTS
 from mcp_sql.schemas import OutcomeReason
 from mcp_sql.schemas import ToolName
@@ -241,7 +242,7 @@ def _build_mcp_server(
     profile: "Profile",
     token_id: str,
     client_ip: str | None,
-    client_redirect: str = "",
+    client: AuditedClient | None = None,
 ) -> FastMCP:
     """Construct a FastMCP server with tools closed over the authenticated
     principal and its bound `profile` (access tier). Called per-request so
@@ -289,7 +290,7 @@ def _build_mcp_server(
             tool=ToolName.LIST_TABLES,
             token_id=token_id,
             client_ip=client_ip,
-            client_redirect=client_redirect,
+            client=client,
         )
         return tables
 
@@ -322,7 +323,7 @@ def _build_mcp_server(
             tool=ToolName.DESCRIBE_TABLE,
             token_id=token_id,
             client_ip=client_ip,
-            client_redirect=client_redirect,
+            client=client,
             detail=f"describe_table({name!r})",
         )
         if name not in tables.values():
@@ -400,7 +401,7 @@ def _build_mcp_server(
             limit=limit,
             token_id=token_id,
             client_ip=client_ip,
-            client_redirect=client_redirect,
+            client=client,
         )
         return fencing.fence_query_result(asdict(result))
 
@@ -497,7 +498,7 @@ class _EveryAlias(set[str]):
 
 
 @csrf_exempt
-@api_view(["GET", "POST", "DELETE"])
+@api_view(["POST"])  # a GET would open an event stream that never ends
 @authentication_classes([MCPOAuth2Authentication])
 @permission_classes([IsAuthenticated])
 def mcp_endpoint(request):
@@ -517,15 +518,7 @@ def mcp_endpoint(request):
     user = request.user
     token = request.auth
     token_id = str(token.pk) if token is not None else ""
-    # The OAuth redirect_uri the token was issued against (the token's
-    # Application's registered `redirect_uris`) — recorded on the audit rows
-    # for cloud-provider attribution: the provider's true callback for an
-    # "exact" cloud client, the host+path prefix for a "prefix" one, the
-    # loopback URI for canonical / DCR clients. `token.application` is a
-    # non-null FK on every DOT AccessToken, so this is safe when a token is set.
-    client_redirect = (
-        (token.application.redirect_uris or "") if token is not None else ""
-    )
+    client = AuditedClient.of(token.application) if token is not None else None
     # Behind a reverse proxy the consumer's real-IP middleware (if wired —
     # see docs/architecture.md "the per-IP throttle trusts YOUR deployment's
     # IP handling") has already rewritten `REMOTE_ADDR` to the derived
@@ -555,7 +548,7 @@ def mcp_endpoint(request):
         profile=profile,
         token_id=token_id,
         client_ip=client_ip,
-        client_redirect=client_redirect,
+        client=client,
     )
     # a2wsgi's `ASGIMiddleware` is a WSGI application by construction, but its
     # stubbed `__call__` is not recognised as the `WSGIApplication` callable

@@ -5,10 +5,17 @@ surface's scope). See `docs/architecture.md` "OAuth surface" for the full
 design rationale."""
 
 from typing import TYPE_CHECKING
+from typing import Any
+from urllib.parse import urlsplit
 
 from django.core.exceptions import PermissionDenied
+from django.utils.decorators import method_decorator
+from django.utils.translation import gettext as _
 from mcp_sql.conf import ResolutionOutcome
 from mcp_sql.conf import mcp_sql_settings
+from mcp_sql.consts import is_loopback_redirect
+from mcp_sql.consts import is_self_registered_name
+from mcp_sql.decorators import refuse_nul
 from oauth2_provider.scopes import get_scopes_backend
 from oauth2_provider.views import AuthorizationView
 
@@ -41,6 +48,30 @@ def _requested_scopes(request: "HttpRequest") -> list[str]:
     )
 
 
+def _client_label(application: Any) -> str:
+    """Who asks for access, in words the operator or this package chose.
+
+    Never the name a client gave itself: anyone could register as "Claude Code".
+    """
+    if is_self_registered_name(application.name):
+        return _("an app that registered itself")
+    return str(application.name)
+
+
+def _client_destination(redirect_uri: str) -> str:
+    """Where the code goes: scheme, host and port of the validated address, rebuilt
+    from its parts, so that `https://claude.ai@evil.example/` shows `evil.example`."""
+    parts = urlsplit(redirect_uri)
+    host = parts.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    port = f":{parts.port}" if parts.port else ""
+    destination = f"{parts.scheme}://{host}{port}"
+    if is_loopback_redirect(redirect_uri):
+        return _("%(address)s (a program on this computer)") % {"address": destination}
+    return destination
+
+
 class MCPAuthorizationView(AuthorizationView):
     """`AuthorizationView` + the MCP issuance gate."""
 
@@ -67,8 +98,8 @@ class MCPAuthorizationView(AuthorizationView):
         # reaches every page this view itself shows.
         #
         # DOT's default consent template shows `application.name`, which
-        # for every dynamically-registered (RFC 7591) client is the opaque
-        # `mcp-sql-<token>` — meaningless to the human approving the grant.
+        # for a dynamically-registered (RFC 7591) client is an opaque token
+        # and, after it, whatever name the client claimed.
         # `RESOURCE_NAME` is the same identity advertised in the RFC 9728
         # discovery metadata and shown by the MCP client — the tool
         # surface's own when the authorization is for one. `setdefault`
@@ -80,8 +111,25 @@ class MCPAuthorizationView(AuthorizationView):
             else mcp_sql_settings.RESOURCE_NAME
         )
         context.setdefault("resource_name", resource_name)
+        if "application" in context:  # the consent page, not an error page
+            context["client_label"] = _client_label(context["application"])
+            context["client_destination"] = _client_destination(context["redirect_uri"])
         return super().render_to_response(context, **response_kwargs)
 
+    def form_invalid(self, form):
+        """The hidden fields came back changed or missing. DOT would show the page
+        again, without the client and the address."""
+        return self.render_to_response(
+            {
+                "error": {
+                    "error": "invalid_request",
+                    "description": _("Start again from your MCP client."),
+                }
+            },
+            status=400,
+        )
+
+    @method_decorator(refuse_nul)
     def dispatch(self, request, *args, **kwargs):
         # Always show the consent page. DOT skips it when `approval_prompt` is
         # "auto" (this query parameter, or the consumer's

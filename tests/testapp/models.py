@@ -14,6 +14,8 @@ no `user` FK and does not qualify).
 """
 
 from django.conf import settings
+from django.contrib.auth.base_user import AbstractBaseUser
+from django.contrib.auth.models import User
 from django.db import models
 
 
@@ -99,3 +101,27 @@ class TestSession(models.Model):
 
     def __str__(self) -> str:
         return f"TestSession {self.session_key} for user #{self.user_id}"
+
+
+class Person(AbstractBaseUser):
+    """People with passwords who are not users of this site: their keys mean nothing
+    in the user table."""
+
+    email = models.EmailField()
+
+    USERNAME_FIELD = "email"
+
+    class Meta:
+        app_label = "mcp_sql_testapp"
+
+    def __str__(self) -> str:
+        return self.email
+
+
+class UserProxy(User):
+    class Meta:
+        app_label = "mcp_sql_testapp"
+        proxy = True
+
+    def __str__(self) -> str:
+        return f"Proxy of {super().__str__()}"
